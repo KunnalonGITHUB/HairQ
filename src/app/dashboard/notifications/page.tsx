@@ -1,7 +1,6 @@
 import { Suspense } from "react";
 import { NotificationsComposer } from "@/components/owner/engagement";
-import { getPageSessionUser as getSessionUser } from "@/lib/auth";
-import { getSalonById } from "@/lib/salon-data";
+import { pageSalonById as getSalonById, pageSessionUser as getSessionUser } from "@/lib/page-data";
 
 export const metadata = { title: "Notifications · HairQ" };
 

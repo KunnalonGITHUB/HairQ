@@ -78,6 +78,19 @@ export type LiveEntry = {
 };
 
 export async function loadLiveQueue(salonId: number, now = new Date()) {
+  // Read in parallel with the queue; filtered against it below.
+  const todaysBookings = bookingRepository.find(salonId, { select: {
+      staffId: bookings.staffId,
+      scheduledAt: bookings.scheduledAt,
+      durationMin: bookings.durationMin,
+      customerId: bookings.customerId,
+    }, where: and(
+        eq(bookings.salonId, salonId),
+        gte(bookings.scheduledAt, salonStartOfDay(now)),
+        lte(bookings.scheduledAt, salonEndOfDay(now)),
+        inArray(bookings.status, ["confirmed", "arrived"]),
+      ) });
+  todaysBookings.catch(() => {});
   const [rows, chairsRaw] = await Promise.all([
     queueRepository.find(salonId, { select: {
         id: queueEntries.id,
@@ -109,19 +122,7 @@ export async function loadLiveQueue(salonId: number, now = new Date()) {
   // estimates fit around them. A booked customer already in the live queue is
   // counted there instead.
   const queuedCustomers = new Set(rows.map((r) => r.customerId));
-  const reservations = (
-    await bookingRepository.find(salonId, { select: {
-        staffId: bookings.staffId,
-        scheduledAt: bookings.scheduledAt,
-        durationMin: bookings.durationMin,
-        customerId: bookings.customerId,
-      }, where: and(
-          eq(bookings.salonId, salonId),
-          gte(bookings.scheduledAt, salonStartOfDay(now)),
-          lte(bookings.scheduledAt, salonEndOfDay(now)),
-          inArray(bookings.status, ["confirmed", "arrived"]),
-        ) })
-  )
+  const reservations = (await todaysBookings)
     .filter((b) => b.staffId != null && !queuedCustomers.has(b.customerId))
     .map((b) => ({ staffId: b.staffId as number, start: b.scheduledAt, durationMin: b.durationMin }));
 

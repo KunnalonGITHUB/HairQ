@@ -1,7 +1,7 @@
 import "server-only";
 import type { EntityMap, EntityName } from "./entities";
 import { compareRows, type Expression, type Ordering, type RowContext, type Selected, type Selection, value } from "./query";
-import { assertSalonId, currentSalonId, defaults, listRows, mutate, nextId, readBucket, RepositoryError, rootSalons, validateShape, type RecordRow } from "./store";
+import { assertSalonId, canPushDown, currentSalonId, defaults, listRows, listRowsByIds, listRowsWhere, mutate, nextId, pushdownTables, readBucket, RepositoryError, rootSalons, validateShape, type Primitive, type Pushdown, type RecordRow } from "./store";
 import { samePhone } from "../phone";
 
 interface FindOptions<S extends Selection | undefined = undefined> {
@@ -102,17 +102,81 @@ async function validateRelationships(table:EntityName,salonId:number,row:RecordR
   }
 }
 
+/* ------------------------------------------------------------------ reads
+ * Picks one condition that Firestore can answer from its automatic
+ * single-field index, so only candidate rows are read. The complete `where`
+ * is still evaluated in memory afterwards, so results never change.
+ */
+const primitive=(v:unknown):v is Primitive=>typeof v==="string"||typeof v==="boolean"||(typeof v==="number"&&Number.isFinite(v));
+function conditions(where:Expression<boolean>|undefined):Expression<boolean>[] {
+  if(!where)return [];
+  return where.conjunction?where.conjunction.flatMap(conditions):[where];
+}
+function choosePushdown(table:EntityName,where:Expression<boolean>|undefined):Pushdown|null {
+  const support=pushdownTables(table);
+  if(!support)return null;
+  let best:{score:number;filter:Pushdown}|null=null;
+  const offer=(score:number,filter:Pushdown)=>{if(!best||score>best.score)best={score,filter};};
+  const ranges=new Map<string,{min?:Date;max?:Date}>();
+  for(const c of conditions(where)) {
+    const eqd=c.equality;
+    if(eqd&&eqd.table===table&&eqd.field!=="salonId"&&primitive(eqd.value)) {
+      if(support==="customer") { if(eqd.field==="customerId")offer(90,{kind:"eq",field:"customerId",value:eqd.value}); continue; }
+      if(eqd.field==="id"&&typeof eqd.value==="number"&&Number.isSafeInteger(eqd.value)&&eqd.value>0)offer(100,{kind:"id",value:eqd.value});
+      else if(eqd.field!=="id")offer(eqd.field==="token"?95:eqd.field==="customerId"?90:50,{kind:"eq",field:eqd.field,value:eqd.value});
+    }
+    const mem=c.membership;
+    if(mem&&mem.table===table&&mem.field!=="salonId"&&mem.values.length>0&&mem.values.every(primitive)) {
+      if(support==="customer") { if(mem.field==="customerId")offer(85,{kind:"in",field:"customerId",values:mem.values}); continue; }
+      if(mem.field!=="id"&&mem.values.length<=30)offer(mem.field==="customerId"?85:30,{kind:"in",field:mem.field,values:mem.values});
+    }
+    const b=c.bound;
+    if(support==="full"&&b&&b.table===table&&b.value instanceof Date&&Number.isFinite(b.value.getTime())) {
+      const r=ranges.get(b.field)??{};
+      // Several bounds on one field: keep the tightest of each kind.
+      if(b.op==="gte")r.min=!r.min||b.value>r.min?b.value:r.min;else r.max=!r.max||b.value<r.max?b.value:r.max;
+      ranges.set(b.field,r);
+    }
+  }
+  // Only with a lower bound: in memory `null <= date` is true (null is 0), but
+  // Firestore never matches null in a range, while `null >= date` fails in both.
+  for(const [field,r]of ranges)if(r.min)offer(r.max?80:40,{kind:"range",field,...r});
+  return (best as {score:number;filter:Pushdown}|null)?.filter??null;
+}
+async function sourceRows<K extends EntityName>(table:K,salonId:number,where:Expression<boolean>|undefined):Promise<EntityMap[K][]> {
+  const filter=canPushDown(table)?choosePushdown(table,where):null;
+  return filter?listRowsWhere(table,salonId,filter):listRows(table,salonId);
+}
+/** Join rows: when the join matches the joined table's `id`, read only the IDs in use. */
+async function joinRows(join:{table:EntityName;on:Expression<boolean>},salonId:number,contexts:RowContext[]):Promise<RecordRow[]> {
+  const link=join.on.link;
+  if(link&&pushdownTables(join.table)==="full"&&canPushDown(join.table)) {
+    const [mine,other]=link[0].table===join.table?[link[0],link[1]]:[link[1],link[0]];
+    if(mine.table===join.table&&mine.field==="id"&&other.table!==join.table) {
+      const ids=contexts.map(ctx=>(ctx[other.table] as Record<string,unknown>|null|undefined)?.[other.field]).filter((v):v is number=>typeof v==="number");
+      return listRowsByIds(join.table,salonId,ids) as unknown as Promise<RecordRow[]>;
+    }
+  }
+  return listRows(join.table,salonId) as unknown as Promise<RecordRow[]>;
+}
+
 function repository<K extends EntityName>(table:K) {
   return {
     async list(salonId:number):Promise<EntityMap[K][]> { assertSalonId(salonId);return listRows(table,salonId); },
     async find<S extends Selection | undefined = undefined>(salonId:number|null,options:FindOptions<S>={}):Promise<Result<K,S>[]> {
       if(table!=='salons'&&salonId===null)throw new RepositoryError("A salon is required.",400);
       const equality=options.where?.equality;
-      const rows=table==='salons'&&salonId===null?await rootSalons(equality?.field,equality?.value):await listRows(table,salonId!);
+      const rows=table==='salons'&&salonId===null?await rootSalons(equality?.field,equality?.value):table==='salons'?await listRows(table,salonId!):await sourceRows(table,salonId!,options.where);
       let contexts:RowContext[]=rows.map(row=>({[table]:row}) as RowContext);
-      for(const join of options.joins??[]) {
-        if(salonId===null)throw new RepositoryError("A salon is required for related data.",400);
-        const joined=await listRows(join.table,salonId);
+      const joins=options.joins??[];
+      if(joins.length&&salonId===null)throw new RepositoryError("A salon is required for related data.",400);
+      // Joins that only depend on the base rows are read in parallel.
+      const independent=(join:{table:EntityName;on:Expression<boolean>})=>!join.on.link||join.on.link.every(side=>side.table===table||side.table===join.table);
+      const base=contexts;
+      const early=joins.map(join=>independent(join)?joinRows(join,salonId!,base):null);
+      for(const promise of early)promise?.catch(()=>{});
+      for(const [index,join]of joins.entries()) {
+        const joined=await(early[index]??joinRows(join,salonId!,contexts));
         contexts=contexts.flatMap(base=> {
           const matches=joined.map(row=>({...base,[join.table]:row}) as RowContext).filter(row=>join.on.evaluate(row));
           return matches.length?matches:join.left?[{...base,[join.table]:null}]:[];

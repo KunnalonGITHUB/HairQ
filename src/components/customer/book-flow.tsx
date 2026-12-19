@@ -1,13 +1,27 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCustomerApp } from "@/components/customer/app-shell";
 import { SalonTopBar } from "@/components/customer/chrome";
-import { IconCheck } from "@/components/icons";
+import {
+  ActionBar,
+  AlertOptions,
+  DetailsFields,
+  FlowIntro,
+  type FlowField,
+  ServiceOptions,
+  StaffOptions,
+  Step,
+} from "@/components/customer/flow-parts";
+import { money, Notice } from "@/components/customer/kit";
+import { FlowSkeleton } from "@/components/customer/skeletons";
+import { IconCalendar, IconCheck } from "@/components/icons";
 import { api, cx, Spinner, toast, usePoll } from "@/components/ui";
 import { readProfile, writeProfile } from "@/lib/local-identity";
-import { ensurePushSubscription } from "@/lib/push-client";
-import { formatSalonDate, formatSalonTime } from "@/lib/salon-time";
+import { ensurePushSubscription, requestNotificationPermission } from "@/lib/push-client";
+import { formatSalonDate, formatSalonTime, salonClock, salonDateKey } from "@/lib/salon-time";
 import type { PublicState } from "@/lib/public-types";
 
 type SlotsPayload = {
@@ -37,6 +51,10 @@ export function BookFlow({ slug }: { slug: string }) {
   const [offers, setOffers] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [invalid, setInvalid] = useState<FlowField>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const phoneRef = useRef<HTMLInputElement>(null);
+  const { features } = useCustomerApp();
 
   useEffect(() => {
     const profile = readProfile(slug);
@@ -136,13 +154,25 @@ export function BookFlow({ slug }: { slug: string }) {
     [data, serviceId],
   );
 
+  /** Shows the message, marks the field and brings it into view. */
+  const fail = (field: FlowField, message: string) => {
+    setError(message);
+    setInvalid(field);
+    if (field === "name") nameRef.current?.focus();
+    else if (field === "phone") phoneRef.current?.focus();
+    else if (field) document.getElementById(`step-${field}`)?.scrollIntoView({ behavior: "smooth" });
+  };
+
   const submit = async () => {
     setError(null);
-    if (!serviceId) return setError("Choose a service.");
-    if (!slot) return setError("Pick a time that works for you.");
-    if (!name.trim()) return setError("Please add your name.");
-    if (phone.replace(/\D/g, "").length < 7) return setError("Please add a valid phone number.");
+    setInvalid(null);
+    if (!serviceId) return fail("service", "Choose a service.");
+    if (!slot) return fail("slot", "Pick a time that works for you.");
+    if (!name.trim()) return fail("name", "Please add your name.");
+    if (phone.replace(/\D/g, "").length < 7) return fail("phone", "Please add a valid phone number.");
 
+    // Ask for alerts while the tap still counts as a user gesture.
+    if (notify || offers) requestNotificationPermission();
     setBusy(true);
     busyRef.current = true;
     try {
@@ -171,24 +201,60 @@ export function BookFlow({ slug }: { slug: string }) {
     }
   };
 
-  if (!data) {
-    return <div className="mx-auto max-w-xl px-4 py-20 text-center text-sm text-muted">Loading…</div>;
-  }
+  if (!data) return <FlowSkeleton />;
 
   if (!data.salon.acceptingBookings) {
     return (
       <>
-        <SalonTopBar slug={slug} name={data.salon.name} back={{ href: `/s/${slug}`, label: "Back" }} />
-        <main className="mx-auto max-w-xl px-4 py-16 text-center">
-          <h1 className="text-[20px] font-semibold tracking-[-0.02em]">Online booking is off right now</h1>
-          <p className="mx-auto mt-2 max-w-sm text-[14px] text-muted">
+        <SalonTopBar
+          slug={slug}
+          name={data.salon.name}
+          logoUrl={data.salon.logoUrl}
+          back={{ href: `/s/${slug}`, label: "Back" }}
+        />
+        <main className="mx-auto flex max-w-xl flex-col items-center px-6 pb-16 pt-16 text-center">
+          <span className="grid h-16 w-16 place-items-center rounded-[20px] bg-[var(--brand-tint-2)] text-[var(--brand-text)]">
+            <IconCalendar width={28} height={28} />
+          </span>
+          <h1 className="mt-5 text-[22px] font-semibold tracking-[-0.02em]">Online booking is off right now</h1>
+          <p className="mt-2 max-w-sm text-[15px] leading-relaxed text-muted">
             {data.salon.name} is only taking walk-ins today. Join the live queue when you arrive, or give the
             salon a call.
           </p>
+          <div className="mt-6 flex w-full max-w-xs flex-col gap-2.5">
+            {features.queue ? (
+              <Link href={`/s/${slug}/join`} className="btn btn-brand btn-lg w-full">
+                Join the live queue
+              </Link>
+            ) : null}
+            {data.salon.phone ? (
+              <a href={`tel:${data.salon.phone}`} className="btn btn-quiet btn-lg w-full">
+                Call the salon
+              </a>
+            ) : null}
+          </div>
         </main>
       </>
     );
   }
+
+  const todayKey = salonDateKey(new Date());
+  const tomorrowKey = salonDateKey(new Date(Date.now() + 86400000));
+  const slotGroups = (() => {
+    if (!slotData) return [];
+    const parts: { label: string; slots: SlotsPayload["slots"] }[] = [
+      { label: "Morning", slots: [] },
+      { label: "Afternoon", slots: [] },
+      { label: "Evening", slots: [] },
+    ];
+    for (const s of slotData.slots) {
+      const hour = salonClock(new Date(s.time)).hour;
+      parts[hour < 12 ? 0 : hour < 17 ? 1 : 2].slots.push(s);
+    }
+    return parts.filter((p) => p.slots.length > 0);
+  })();
+  const openCount = slotData?.slots.filter((s) => s.available).length ?? 0;
+  const staffStep = data.staff.length > 0 ? 1 : 0;
 
   return (
     <>
@@ -198,220 +264,192 @@ export function BookFlow({ slug }: { slug: string }) {
         logoUrl={data.salon.logoUrl}
         back={{ href: `/s/${slug}`, label: "Back" }}
       />
-      <main className="mx-auto max-w-xl px-4 pb-28">
-        <div className="pt-6">
-          <h1 className="text-[23px] font-semibold leading-tight tracking-[-0.025em]">Book an appointment</h1>
-          <p className="mt-1.5 text-[13.5px] text-muted">
-            Pick a time that suits you — we&apos;ll keep the chair free.
-          </p>
-        </div>
+      <main className="mx-auto max-w-xl px-4">
+        <FlowIntro title="Book an appointment" subtitle="Pick a time that suits you — we'll keep the chair free." />
 
-        <section className="mt-6">
-          <p className="lbl">Service</p>
-          <div className="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1">
-            {data.services.map((s) => (
-              <button
-                key={s.id}
-                onClick={() => setServiceId(s.id)}
-                className={cx(
-                  "shrink-0 rounded-xl border px-3.5 py-2.5 text-left transition-all",
-                  serviceId === s.id
-                    ? "border-transparent bg-ink text-white"
-                    : "border-line bg-surface hover:border-line-2",
-                )}
-              >
-                <span className="block text-[13.5px] font-medium">{s.name}</span>
-                <span
-                  className={cx("num block text-[12px]", serviceId === s.id ? "text-white/60" : "text-muted")}
-                >
-                  {s.durationMin} min · ₹{s.price}
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
+        <Step n={1} title="Choose a service" id="step-service" invalid={invalid === "service"}>
+          <ServiceOptions
+            services={data.services}
+            value={serviceId}
+            onChange={setServiceId}
+            currency={data.salon.currency}
+            label="Service"
+          />
+        </Step>
 
         {data.staff.length > 0 ? (
-          <section className="mt-6">
-            <p className="lbl">Barber</p>
-            <div className="flex flex-wrap gap-2">
-              <button
-                onClick={() => setStaffId(null)}
-                className={cx(
-                  "rounded-lg border px-3 py-2 text-[13.5px] font-medium transition-all",
-                  staffId === null ? "border-transparent bg-ink text-white" : "border-line bg-surface text-ink-2",
-                )}
-              >
-                Anyone
-              </button>
-              {data.staff.map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => setStaffId(m.id)}
-                  className={cx(
-                    "rounded-lg border px-3 py-2 text-[13.5px] font-medium transition-all",
-                    staffId === m.id ? "border-transparent bg-ink text-white" : "border-line bg-surface text-ink-2",
-                  )}
-                >
-                  {m.name}
-                </button>
-              ))}
-            </div>
-          </section>
+          <Step n={2} title="Barber">
+            <StaffOptions staff={data.staff} value={staffId} onChange={setStaffId} anyLabel="Anyone" label="Barber" />
+          </Step>
         ) : null}
 
-        <section className="mt-6">
-          <p className="lbl">Date</p>
-          <div className="thin-scroll -mx-4 flex gap-2 overflow-x-auto px-4 pb-1">
-            {slotData?.days.map((d) => (
-              <button
-                key={d.date}
-                disabled={d.closed}
-                onClick={() => loadSlots(d.date)}
-                className={cx(
-                  "w-[62px] shrink-0 rounded-xl border py-2.5 text-center transition-all",
-                  d.date === date
-                    ? "border-transparent bg-ink text-white"
-                    : d.closed
-                      ? "border-line bg-paper-2 text-faint"
-                      : "border-line bg-surface hover:border-line-2",
-                )}
-              >
-                <span className="block text-[11px] uppercase tracking-wide opacity-70">{d.weekday}</span>
-                <span className="num block text-[17px] font-semibold leading-tight">{d.dayNum}</span>
-                <span className="block text-[10.5px] opacity-60">{d.closed ? "Closed" : d.month}</span>
-              </button>
-            ))}
+        <Step
+          n={2 + staffStep}
+          title="Date & time"
+          id="step-slot"
+          invalid={invalid === "slot"}
+          hint={
+            slotData && !loadingSlots
+              ? openCount > 0
+                ? `${openCount} ${openCount === 1 ? "time" : "times"} free on ${
+                    date === todayKey ? "today" : date === tomorrowKey ? "tomorrow" : "this day"
+                  }`
+                : undefined
+              : undefined
+          }
+        >
+          <div role="radiogroup" aria-label="Date" className="no-scrollbar -mx-4 flex gap-2 overflow-x-auto px-4 pb-1">
+            {slotData
+              ? slotData.days.map((d) => {
+                  const selected = d.date === date;
+                  return (
+                    <button
+                      key={d.date}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={d.closed}
+                      onClick={() => loadSlots(d.date)}
+                      className={cx(
+                        "tap flex w-[64px] shrink-0 flex-col items-center rounded-2xl border py-2.5 text-center",
+                        selected
+                          ? "border-ink bg-ink text-white"
+                          : d.closed
+                            ? "cursor-not-allowed border-line bg-paper-2 text-faint"
+                            : "border-line bg-surface text-ink hover:border-line-2",
+                      )}
+                    >
+                      <span className={cx("text-[12px] font-medium", selected ? "text-white/70" : "text-muted")}>
+                        {d.date === todayKey ? "Today" : d.weekday}
+                      </span>
+                      <span className="num text-[20px] font-semibold leading-tight">{d.dayNum}</span>
+                      <span className={cx("text-[11.5px]", selected ? "text-white/60" : "text-faint")}>
+                        {d.closed ? "Closed" : d.month}
+                      </span>
+                    </button>
+                  );
+                })
+              : Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="skeleton h-[78px] w-[64px] shrink-0 rounded-2xl" />
+                ))}
           </div>
-        </section>
 
-        <section className="mt-6">
-          <p className="lbl">Available times</p>
-          {loadingSlots ? (
-            <div className="grid grid-cols-4 gap-2">
-              {Array.from({ length: 8 }).map((_, i) => (
-                <div key={i} className="h-10 animate-pulse rounded-lg bg-line/60" />
-              ))}
-            </div>
-          ) : slotData && slotData.slots.length > 0 ? (
-            <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
-              {slotData.slots.map((s) =>
-                s.available ? (
-                  <button
-                    key={s.time}
-                    onClick={() => setSlot(s.time)}
-                    className={cx(
-                      "num rounded-lg border py-2.5 text-[13px] font-medium transition-all",
-                      slot === s.time
-                        ? "border-transparent text-white"
-                        : "border-line bg-surface text-ink-2 hover:border-line-2",
-                    )}
-                    style={slot === s.time ? { background: "var(--brand)" } : undefined}
-                  >
-                    {s.label}
-                  </button>
-                ) : (
-                  <button
-                    key={s.time}
-                    type="button"
-                    disabled
-                    aria-label={`${s.label}, booked`}
-                    className="num cursor-not-allowed rounded-lg border border-line bg-paper-2 py-1.5 text-[13px] font-medium leading-tight text-faint"
-                  >
-                    <span className="line-through">{s.label}</span>
-                    <span className="block text-[10.5px] font-normal">Booked</span>
-                  </button>
-                ),
-              )}
-            </div>
-          ) : (
-            <div className="rounded-xl border border-line bg-surface px-4 py-6 text-center">
-              <p className="text-[14px] font-medium">No free slots on this day</p>
-              <p className="mt-1 text-[13px] text-muted">
-                Try another date, or join the live queue when the salon is open.
-              </p>
-            </div>
-          )}
-        </section>
-
-        <section className="mt-7">
-          <p className="lbl">Your details</p>
-          <div className="space-y-2.5">
-            <input
-              className="field"
-              placeholder="Your name"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              autoComplete="name"
-            />
-            <input
-              className="field"
-              placeholder="Phone number"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              inputMode="tel"
-              autoComplete="tel"
-            />
-          </div>
-          <div className="mt-3.5 space-y-2 rounded-xl border border-line bg-surface p-3.5">
-            <label className="flex cursor-pointer items-start gap-2.5">
-              <input
-                type="checkbox"
-                checked={notify}
-                onChange={(e) => setNotify(e.target.checked)}
-                className="mt-0.5 h-4 w-4 accent-[var(--brand)]"
-              />
-              <span className="text-[13px] leading-snug">
-                <span className="font-medium">Remind me before my appointment</span>
-                <span className="block text-muted">Booking confirmations and reminders.</span>
-              </span>
-            </label>
-            <label className="flex cursor-pointer items-start gap-2.5">
-              <input
-                type="checkbox"
-                checked={offers}
-                onChange={(e) => setOffers(e.target.checked)}
-                className="mt-0.5 h-4 w-4 accent-[var(--brand)]"
-              />
-              <span className="text-[13px] leading-snug">
-                <span className="font-medium">Send me offers from {data.salon.name}</span>
-                <span className="block text-muted">You can turn this off anytime.</span>
-              </span>
-            </label>
-          </div>
-        </section>
-
-        {error ? (
-          <p className="mt-4 rounded-lg border border-[#f0d7d5] bg-rose-soft px-3.5 py-2.5 text-[13px] text-rose">
-            {error}
-          </p>
-        ) : null}
-      </main>
-
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-paper/95 px-4 py-3 backdrop-blur-md">
-        <div className="mx-auto flex max-w-xl items-center gap-3">
-          <div className="min-w-0 flex-1">
-            {slot && service ? (
-              <>
-                <p className="truncate text-[13px] font-medium">
-                  {formatSalonDate(new Date(slot), { weekday: "long", day: "numeric", month: "short" })}
-                  {" · "}
-                  {formatSalonTime(new Date(slot))}
-                </p>
-                <p className="num text-[12px] text-muted">
-                  {service.name} · {service.durationMin} min · ₹{service.price}
-                </p>
-              </>
+          <div className="mt-5">
+            {loadingSlots ? (
+              <div className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                {Array.from({ length: 9 }).map((_, i) => (
+                  <div key={i} className="skeleton h-12 rounded-xl" />
+                ))}
+              </div>
+            ) : slotData && slotData.slots.length > 0 ? (
+              <div className="space-y-5">
+                {slotGroups.map((g) => (
+                  <div key={g.label}>
+                    <p className="mb-2 text-[13px] font-semibold text-muted">{g.label}</p>
+                    <div role="radiogroup" aria-label={`${g.label} times`} className="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                      {g.slots.map((s) =>
+                        s.available ? (
+                          <button
+                            key={s.time}
+                            type="button"
+                            role="radio"
+                            aria-checked={slot === s.time}
+                            onClick={() => {
+                              setSlot(s.time);
+                              if (invalid === "slot") {
+                                setInvalid(null);
+                                setError(null);
+                              }
+                            }}
+                            className={cx(
+                              "tap num h-12 rounded-xl border text-[14.5px] font-semibold",
+                              slot === s.time
+                                ? "border-[var(--brand)] bg-[var(--brand)] text-[var(--brand-fg)] shadow-[0_6px_14px_-8px_var(--brand)]"
+                                : "border-line bg-surface text-ink hover:border-[var(--brand-edge)]",
+                            )}
+                          >
+                            {s.label}
+                          </button>
+                        ) : (
+                          <button
+                            key={s.time}
+                            type="button"
+                            disabled
+                            aria-label={`${s.label}, booked`}
+                            className="num flex h-12 cursor-not-allowed flex-col items-center justify-center rounded-xl border border-dashed border-line bg-paper-2 text-faint"
+                          >
+                            <span className="text-[13.5px] font-medium leading-tight line-through">{s.label}</span>
+                            <span className="text-[11px] leading-tight">Booked</span>
+                          </button>
+                        ),
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : (
-              <p className="text-[13px] text-muted">Select a time to continue</p>
+              <Notice title="No free slots on this day" icon={<IconCalendar width={20} height={20} />}>
+                Try another date, or join the live queue when the salon is open.
+              </Notice>
             )}
           </div>
-          <button className="btn btn-brand btn-lg" onClick={submit} disabled={busy || !slot}>
-            {busy ? <Spinner /> : <IconCheck width={15} height={15} />}
-            {busy ? "Booking…" : "Confirm booking"}
-          </button>
-        </div>
-      </div>
+        </Step>
+
+        <Step n={3 + staffStep} title="Your details" invalid={invalid === "name" || invalid === "phone"}>
+          <DetailsFields
+            name={name}
+            phone={phone}
+            onName={(v) => {
+              setName(v);
+              if (invalid === "name") setInvalid(null);
+            }}
+            onPhone={(v) => {
+              setPhone(v);
+              if (invalid === "phone") setInvalid(null);
+            }}
+            invalid={invalid}
+            nameRef={nameRef}
+            phoneRef={phoneRef}
+          />
+          <AlertOptions
+            notify={notify}
+            onNotify={setNotify}
+            notifyTitle="Remind me before my appointment"
+            notifyHint="Booking confirmations and reminders."
+            offers={offers}
+            onOffers={setOffers}
+            salonName={data.salon.name}
+            offersHint="You can turn this off anytime."
+          />
+        </Step>
+
+        <div className="app-bottom-space-lg" />
+      </main>
+
+      <ActionBar
+        error={error}
+        summary={
+          slot && service ? (
+            <>
+              <p className="truncate text-[14px] font-semibold">
+                {formatSalonDate(new Date(slot), { weekday: "short", day: "numeric", month: "short" })}
+                {" · "}
+                {formatSalonTime(new Date(slot))}
+              </p>
+              <p className="num truncate text-[12.5px] text-muted">
+                {service.name} · {service.durationMin} min · {money(service.price, data.salon.currency)}
+              </p>
+            </>
+          ) : (
+            <p className="text-[13.5px] leading-snug text-muted">Select a time to continue</p>
+          )
+        }
+      >
+        <button className="btn btn-brand btn-lg shrink-0" onClick={submit} disabled={busy || !slot}>
+          {busy ? <Spinner /> : <IconCheck width={16} height={16} />}
+          {busy ? "Booking…" : "Confirm"}
+        </button>
+      </ActionBar>
     </>
   );
 }

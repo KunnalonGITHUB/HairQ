@@ -40,13 +40,28 @@ function invalidCredential(error: unknown): boolean {
   const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
   return ["auth/argument-error", "auth/invalid-session-cookie", "auth/session-cookie-expired", "auth/session-cookie-revoked", "auth/user-disabled", "auth/user-not-found", "auth/invalid-id-token", "auth/id-token-expired"].includes(code);
 }
+/** The uid a session cookie claims, before verification. Used only to start lookups early. */
+export function claimedUid(value: string): string | null {
+  try {
+    const payload: unknown = JSON.parse(Buffer.from(value.split(".")[1] ?? "", "base64url").toString("utf8"));
+    const sub = payload && typeof payload === "object" && "sub" in payload ? payload.sub : null;
+    return typeof sub === "string" && sub.length > 0 && sub.length <= 128 ? sub : null;
+  } catch { return null; }
+}
 export async function getSessionUser(): Promise<SessionUser | null> {
   const value = (await cookies()).get(SESSION_COOKIE)?.value;
   if (!value) return null;
   let token: DecodedIdToken;
   const auth = getFirebaseAdminAuth();
+  // Load the operator profile while the cookie (and its revocation) is being
+  // verified, instead of after. The result is used only once verification
+  // succeeds for that same uid; otherwise it is discarded.
+  const claimed = claimedUid(value);
+  const early = claimed ? authorizedUser(claimed) : null;
+  early?.catch(() => {});
   try { token = await auth.verifySessionCookie(value, true); }
   catch (error) { if (invalidCredential(error)) return null; throw error; }
+  if (early && token.uid === claimed) return early;
   return authorizedUser(token.uid);
 }
 export async function getPageSessionUser(): Promise<SessionUser | null> {

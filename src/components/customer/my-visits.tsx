@@ -2,14 +2,24 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
+import { useCustomerApp } from "@/components/customer/app-shell";
 import { SalonTopBar } from "@/components/customer/chrome";
-import { IconBell, IconChevronRight } from "@/components/icons";
-import { api, cx, EmptyState, Spinner, toast } from "@/components/ui";
+import { Avatar, Notice, SectionHeader, SwitchRow } from "@/components/customer/kit";
+import {
+  IconBell,
+  IconBellOff,
+  IconCalendar,
+  IconChevronRight,
+  IconScissors,
+  IconTag,
+  IconUser,
+} from "@/components/icons";
+import { api, cx, Spinner, toast } from "@/components/ui";
 import { NotificationCard } from "@/components/notification-card";
 import { readProfile, writeProfile } from "@/lib/local-identity";
 import { ensurePushSubscription } from "@/lib/push-client";
 import { sinceLabel } from "@/lib/time";
-import { formatSalonDate, formatSalonTime } from "@/lib/salon-time";
+import { formatSalonDate, formatSalonTime, relativeSalonDay } from "@/lib/salon-time";
 
 type Lookup = {
   customer: {
@@ -44,11 +54,15 @@ export function MyVisits({
   salonName: string;
   salonLogoUrl?: string | null;
 }) {
+  const { features } = useCustomerApp();
   const [phone, setPhone] = useState("");
   const [data, setData] = useState<Lookup | null>(null);
   const [feed, setFeed] = useState<Feed | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [booting, setBooting] = useState(true);
+  const [editing, setEditing] = useState(false);
+  const [permission, setPermission] = useState<NotificationPermission | "unsupported">("default");
 
   const lookup = useCallback(
     async (value: string) => {
@@ -57,6 +71,7 @@ export function MyVisits({
       try {
         const res = await api<Lookup>(`/api/public/${slug}/lookup`, { body: { phone: value } });
         setData(res);
+        setEditing(false);
         writeProfile(slug, { phone: value, name: res.customer.name, customerId: res.customer.id });
         const f = await fetch(`/api/public/${slug}/notify?customerId=${res.customer.id}`, {
           cache: "no-store",
@@ -70,6 +85,7 @@ export function MyVisits({
         setError(err instanceof Error ? err.message : "We couldn't find that number.");
       } finally {
         setBusy(false);
+        setBooting(false);
       }
     },
     [slug],
@@ -80,8 +96,21 @@ export function MyVisits({
     if (profile.phone) {
       setPhone(profile.phone);
       lookup(profile.phone);
+    } else {
+      setBooting(false);
     }
   }, [slug, lookup]);
+
+  useEffect(() => {
+    setPermission(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
+  }, [data]);
+
+  // Arriving from the bell: bring the updates into view once they exist.
+  useEffect(() => {
+    if (feed && window.location.hash === "#updates") {
+      document.getElementById("updates")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [feed]);
 
   const updatePrefs = async (patch: Record<string, boolean>) => {
     if (!data) return;
@@ -103,127 +132,214 @@ export function MyVisits({
     } else {
       toast(push.message, "err");
     }
+    setPermission(typeof Notification === "undefined" ? "unsupported" : Notification.permission);
   };
+
+  const showForm = !data || editing;
+  const anyAlertOn = Boolean(
+    data?.subscription && (data.subscription.queueOptIn || data.subscription.bookingOptIn || data.subscription.marketingOptIn),
+  );
 
   return (
     <>
-      <SalonTopBar slug={slug} name={salonName} back={{ href: `/s/${slug}`, label: "Salon" }} />
-      <main className="mx-auto max-w-xl px-4 pb-16">
-        <h1 className="pt-6 text-[23px] font-semibold tracking-[-0.025em]">Your visits</h1>
-        <p className="mt-1.5 text-[13.5px] text-muted">
-          Enter the number you use at {salonName} to see bookings, history and updates.
-        </p>
-
-        <div className="mt-4 flex gap-2">
-          <input
-            className="field flex-1"
-            placeholder="Phone number"
-            value={phone}
-            inputMode="tel"
-            onChange={(e) => setPhone(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && lookup(phone)}
-          />
-          <button className="btn btn-primary" onClick={() => lookup(phone)} disabled={busy || !phone}>
-            {busy ? <Spinner /> : null} Find
-          </button>
-        </div>
-
-        {error ? (
-          <div className="mt-5 rounded-xl border border-line bg-surface px-4 py-5 text-center">
-            <p className="text-[14px] font-medium">{error}</p>
-            <p className="mt-1 text-[13px] text-muted">
-              Join the live queue or book once and your history will show up here.
-            </p>
-            <Link href={`/s/${slug}`} className="btn btn-quiet btn-sm mt-3">
-              Go to salon
-            </Link>
+      <SalonTopBar
+        slug={slug}
+        name={salonName}
+        logoUrl={salonLogoUrl}
+        back={{ href: `/s/${slug}`, label: "Salon" }}
+        title="My visits"
+      />
+      <main className="mx-auto max-w-xl px-4">
+        {booting ? (
+          <div className="pt-4" aria-busy="true" aria-label="Loading">
+            <div className="skeleton h-40 w-full rounded-[24px]" />
+            <div className="skeleton mt-6 h-5 w-32" />
+            <div className="skeleton mt-3 h-36 w-full rounded-[20px]" />
           </div>
         ) : null}
 
-        {data ? (
-          <>
-            <section className="mt-6 rounded-2xl border border-line bg-surface p-4">
-              <div className="flex items-start justify-between">
-                <div>
-                  <p className="text-[16px] font-semibold tracking-[-0.01em]">{data.customer.name}</p>
-                  <p className="num text-[13px] text-muted">{data.customer.phone}</p>
-                </div>
-                <div className="text-right">
-                  <p className="num text-[20px] font-semibold leading-none">{data.customer.totalVisits}</p>
-                  <p className="text-[11.5px] text-muted">visits</p>
-                </div>
-              </div>
-              {data.customer.lastVisitAt ? (
-                <p className="mt-3 border-t border-line pt-3 text-[12.5px] text-muted">
-                  Last visit {sinceLabel(new Date(data.customer.lastVisitAt))} ·{" "}
-                  <span className="num">{data.customer.loyaltyPoints}</span> points earned
+        {/* ---------------------------------------------------- lookup */}
+        {!booting && showForm ? (
+          <section className={cx("rise", data ? "mt-4" : "pt-8")}>
+            {!data ? (
+              <div className="mb-6 flex flex-col items-center text-center">
+                <span className="grid h-16 w-16 place-items-center rounded-[20px] bg-[var(--brand-tint-2)] text-[var(--brand-text)]">
+                  <IconUser width={28} height={28} />
+                </span>
+                <h2 className="mt-4 text-[22px] font-semibold tracking-[-0.02em]">Find your visits</h2>
+                <p className="mt-1.5 max-w-xs text-[15px] leading-snug text-muted">
+                  Enter the number you use at {salonName} to see bookings, history and updates.
                 </p>
-              ) : null}
+              </div>
+            ) : null}
+            <form
+              className="card p-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (phone) lookup(phone);
+              }}
+            >
+              <label htmlFor="lookup-phone" className="mb-1.5 block text-[13.5px] font-medium text-ink-2">
+                Mobile number
+              </label>
+              <input
+                id="lookup-phone"
+                type="tel"
+                className="field num"
+                placeholder="e.g. 98765 43210"
+                value={phone}
+                inputMode="tel"
+                autoComplete="tel"
+                enterKeyHint="search"
+                onChange={(e) => setPhone(e.target.value)}
+              />
+              <div className="mt-3 flex gap-2">
+                {data ? (
+                  <button type="button" className="btn btn-quiet btn-lg flex-1" onClick={() => setEditing(false)}>
+                    Cancel
+                  </button>
+                ) : null}
+                <button type="submit" className="btn btn-primary btn-lg flex-1" disabled={busy || !phone}>
+                  {busy ? <Spinner /> : null} {data ? "Switch" : "Find my visits"}
+                </button>
+              </div>
+            </form>
+
+            {error ? (
+              <div className="mt-4">
+                <Notice
+                  title={error}
+                  action={
+                    <Link href={`/s/${slug}`} className="btn btn-quiet btn-sm">
+                      Go to salon
+                    </Link>
+                  }
+                >
+                  Join the live queue or book once and your history will show up here.
+                </Notice>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+
+        {!booting && data ? (
+          <>
+            {/* ------------------------------------------------ profile */}
+            <section className="card rise mt-4 overflow-hidden">
+              <div className="flex items-center gap-3.5 p-4">
+                <Avatar name={data.customer.name} size={52} />
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[17px] font-semibold tracking-[-0.01em]">{data.customer.name}</p>
+                  <p className="num truncate text-[14px] text-muted">{data.customer.phone}</p>
+                </div>
+                {!editing ? (
+                  <button type="button" className="btn btn-ghost btn-sm shrink-0" onClick={() => setEditing(true)}>
+                    Not you?
+                  </button>
+                ) : null}
+              </div>
+              <div className="grid grid-cols-3 divide-x divide-line border-t border-line">
+                <Stat value={String(data.customer.totalVisits)} label={data.customer.totalVisits === 1 ? "visit" : "visits"} />
+                <Stat value={String(data.customer.loyaltyPoints)} label="points" />
+                <Stat
+                  value={data.customer.lastVisitAt ? sinceLabel(new Date(data.customer.lastVisitAt)) : "—"}
+                  label="last visit"
+                  small
+                />
+              </div>
             </section>
 
             {data.activeQueue ? (
               <Link
                 href={`/s/${slug}/q/${data.activeQueue.token}`}
-                className="mt-3 flex items-center gap-3 rounded-xl border px-4 py-3"
-                style={{ background: "var(--brand-soft)", borderColor: "var(--brand-line)" }}
+                className="tap mt-3 flex items-center gap-3 rounded-[20px] border border-[var(--brand-edge)] bg-[var(--brand-tint)] px-4 py-3.5"
               >
-                <span className="live-dot h-2 w-2 rounded-full" style={{ background: "var(--brand)" }} />
-                <span className="flex-1 text-[13.5px] font-medium" style={{ color: "var(--brand)" }}>
+                <span className="relative flex h-2.5 w-2.5 shrink-0">
+                  <span className="live-ring absolute inline-flex h-full w-full rounded-full bg-[var(--brand)]" />
+                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[var(--brand)]" />
+                </span>
+                <span className="flex-1 text-[15px] font-semibold text-[var(--brand-text)]">
                   You&apos;re in the live queue right now
                 </span>
-                <IconChevronRight width={16} height={16} className="text-muted" />
+                <IconChevronRight width={18} height={18} className="text-[var(--brand-text)]" />
               </Link>
             ) : null}
 
-            {data.upcoming.length > 0 ? (
-              <section className="mt-6">
-                <h2 className="lbl">Upcoming</h2>
-                <div className="overflow-hidden rounded-xl border border-line bg-surface">
+            {/* ----------------------------------------------- upcoming */}
+            <section className="mt-8">
+              <SectionHeader
+                title="Upcoming"
+                action={
+                  features.bookings ? (
+                    <Link href={`/s/${slug}/book`} className="btn btn-sm bg-transparent text-[var(--brand-text)] hover:bg-[var(--brand-tint)]">
+                      Book
+                    </Link>
+                  ) : undefined
+                }
+              />
+              {data.upcoming.length > 0 ? (
+                <div className="card overflow-hidden">
                   {data.upcoming.map((b, i) => (
                     <Link
                       key={b.token}
                       href={`/s/${slug}/b/${b.token}`}
-                      className={cx("flex items-center gap-3 px-4 py-3", i > 0 && "border-t border-line")}
+                      className={cx(
+                        "flex items-center gap-3.5 px-4 py-3.5 transition-colors hover:bg-paper-2",
+                        i > 0 && "border-t border-line",
+                      )}
                     >
-                      <div className="flex-1">
-                        <p className="text-[14px] font-medium">
-                          {formatSalonDate(new Date(b.scheduledAt), {
-                            weekday: "short",
-                            day: "numeric",
-                            month: "short",
-                          })}
-                          {" · "}
-                          {formatSalonTime(new Date(b.scheduledAt))}
+                      <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--brand-tint-2)] text-[var(--brand-text)]">
+                        <IconCalendar width={19} height={19} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[15px] font-semibold">
+                          {relativeSalonDay(new Date(b.scheduledAt))} · {formatSalonTime(new Date(b.scheduledAt))}
                         </p>
-                        <p className="text-[12.5px] text-muted">
+                        <p className="truncate text-[13px] text-muted">
                           {b.serviceName}
                           {b.staffName ? ` · ${b.staffName}` : ""}
                         </p>
                       </div>
-                      <IconChevronRight width={15} height={15} className="text-faint" />
+                      <IconChevronRight width={17} height={17} className="shrink-0 text-faint" />
                     </Link>
                   ))}
                 </div>
-              </section>
-            ) : null}
+              ) : (
+                <div className="card px-4 py-5 text-center">
+                  <p className="text-[14.5px] font-medium">No upcoming appointments</p>
+                  <p className="mt-0.5 text-[13px] text-muted">Your next booking will show up here.</p>
+                </div>
+              )}
+            </section>
 
-            <section className="mt-6">
-              <h2 className="lbl">Notifications</h2>
-              <div className="space-y-2.5 rounded-xl border border-line bg-surface p-4">
-                <Toggle
-                  label="Queue updates"
+            {/* ---------------------------------------------- alerts */}
+            <section className="mt-8">
+              <SectionHeader title="Notifications" hint="Choose what we can alert you about." />
+              {permission === "denied" && anyAlertOn ? (
+                <div className="mb-3">
+                  <Notice tone="warn" title="Notifications are blocked" icon={<IconBellOff width={19} height={19} />}>
+                    Allow notifications for this site in your browser or phone settings to receive alerts.
+                  </Notice>
+                </div>
+              ) : null}
+              <div className="card divide-y divide-line px-4">
+                <SwitchRow
+                  icon={<IconScissors width={18} height={18} />}
+                  title="Queue updates"
                   hint="When your turn is close."
                   checked={data.subscription?.queueOptIn ?? false}
                   onChange={(v) => updatePrefs({ queueOptIn: v })}
                 />
-                <Toggle
-                  label="Booking reminders"
+                <SwitchRow
+                  icon={<IconCalendar width={18} height={18} />}
+                  title="Booking reminders"
                   hint="Confirmations and changes."
                   checked={data.subscription?.bookingOptIn ?? false}
                   onChange={(v) => updatePrefs({ bookingOptIn: v })}
                 />
-                <Toggle
-                  label="Offers from the salon"
+                <SwitchRow
+                  icon={<IconTag width={18} height={18} />}
+                  title="Offers from the salon"
                   hint="Occasional discounts. Never spam."
                   checked={data.subscription?.marketingOptIn ?? false}
                   onChange={(v) => updatePrefs({ marketingOptIn: v })}
@@ -231,9 +347,10 @@ export function MyVisits({
               </div>
             </section>
 
-            {feed && feed.notifications.length > 0 ? (
-              <section className="mt-6">
-                <h2 className="lbl">Recent updates</h2>
+            {/* --------------------------------------------- updates */}
+            <section className="mt-8">
+              <SectionHeader title="Recent updates" id="updates" />
+              {feed && feed.notifications.length > 0 ? (
                 <div className="space-y-2">
                   {feed.notifications.map((n) => (
                     <NotificationCard
@@ -243,46 +360,52 @@ export function MyVisits({
                       iconUrl={`/s/${slug}/icon.svg`}
                       title={n.title}
                       body={n.body}
-                      kind={
-                        n.type === "marketing" ? "marketing" : n.type === "booking" ? "booking" : "queue"
-                      }
+                      kind={n.type === "marketing" ? "marketing" : n.type === "booking" ? "booking" : "queue"}
                       time={n.deliveredAt}
                       showChevron={false}
                     />
                   ))}
                 </div>
-              </section>
-            ) : null}
+              ) : (
+                <div className="card flex flex-col items-center px-4 py-7 text-center">
+                  <span className="grid h-11 w-11 place-items-center rounded-full bg-paper text-faint">
+                    <IconBell width={20} height={20} />
+                  </span>
+                  <p className="mt-3 text-[14.5px] font-medium">You&apos;re all caught up</p>
+                  <p className="mt-0.5 text-[13px] text-muted">Queue alerts and messages from {salonName} appear here.</p>
+                </div>
+              )}
+            </section>
 
-            <section className="mt-6">
-              <h2 className="lbl">Visit history</h2>
+            {/* --------------------------------------------- history */}
+            <section className="mt-8">
+              <SectionHeader title="Visit history" />
               {data.visits.length === 0 ? (
-                <div className="rounded-xl border border-line bg-surface">
-                  <EmptyState
-                    title="No visits recorded yet"
-                    hint="Your past services will appear here after your first visit."
-                    icon={<IconBell width={18} height={18} />}
-                  />
+                <div className="card flex flex-col items-center px-4 py-7 text-center">
+                  <span className="grid h-11 w-11 place-items-center rounded-full bg-paper text-faint">
+                    <IconScissors width={20} height={20} />
+                  </span>
+                  <p className="mt-3 text-[14.5px] font-medium">No visits recorded yet</p>
+                  <p className="mt-0.5 text-[13px] text-muted">Your past services will appear here after your first visit.</p>
                 </div>
               ) : (
-                <div className="overflow-hidden rounded-xl border border-line bg-surface">
+                <div className="card overflow-hidden">
                   {data.visits.map((v, i) => (
                     <div
                       key={v.id}
-                      className={cx("flex items-center gap-3 px-4 py-3", i > 0 && "border-t border-line")}
+                      className={cx("flex items-center gap-3.5 px-4 py-3.5", i > 0 && "border-t border-line")}
                     >
-                      <div className="flex-1">
-                        <p className="text-[14px] font-medium">{v.serviceName}</p>
-                        <p className="text-[12.5px] text-muted">
-                          {new Date(v.completedAt).toLocaleDateString("en-US", {
-                            day: "numeric",
-                            month: "short",
-                            year: "numeric",
-                          })}
+                      <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-paper text-muted">
+                        <IconScissors width={17} height={17} />
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[15px] font-medium">{v.serviceName}</p>
+                        <p className="truncate text-[13px] text-muted">
+                          {formatSalonDate(new Date(v.completedAt), { day: "numeric", month: "short", year: "numeric" })}
                           {v.staffName ? ` · ${v.staffName}` : ""}
                         </p>
                       </div>
-                      <span className="num text-[13.5px] font-medium">₹{v.amount}</span>
+                      <span className="num shrink-0 text-[15px] font-semibold">₹{v.amount}</span>
                     </div>
                   ))}
                 </div>
@@ -290,46 +413,18 @@ export function MyVisits({
             </section>
           </>
         ) : null}
+
+        <div className="app-bottom-space" />
       </main>
     </>
   );
 }
 
-function Toggle({
-  label,
-  hint,
-  checked,
-  onChange,
-}: {
-  label: string;
-  hint: string;
-  checked: boolean;
-  onChange: (v: boolean) => void;
-}) {
+function Stat({ value, label, small }: { value: string; label: string; small?: boolean }) {
   return (
-    <label className="flex cursor-pointer items-center gap-3">
-      <span className="flex-1">
-        <span className="block text-[13.5px] font-medium">{label}</span>
-        <span className="block text-[12.5px] text-muted">{hint}</span>
-      </span>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={cx(
-          "relative h-6 w-10 shrink-0 rounded-full transition-colors",
-          checked ? "" : "bg-line-2",
-        )}
-        style={checked ? { background: "var(--brand)" } : undefined}
-      >
-        <span
-          className={cx(
-            "absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-all",
-            checked ? "left-[18px]" : "left-0.5",
-          )}
-        />
-      </button>
-    </label>
+    <div className="px-3 py-3.5 text-center">
+      <p className={cx("num truncate font-semibold leading-tight", small ? "pt-1 text-[14px]" : "text-[20px]")}>{value}</p>
+      <p className="mt-0.5 text-[12.5px] text-muted">{label}</p>
+    </div>
   );
 }

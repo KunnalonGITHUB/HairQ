@@ -3,7 +3,9 @@ import {test} from 'node:test';
 import {fixture} from './support/firestore-harness.mjs';
 
 test('Firestore unavailable errors produce safe 503 responses on protected and public routes',async()=>{
-  const h=await fixture();h.db.runTransaction=async()=>{throw Object.assign(new Error('Private infrastructure details'),{code:14});};
+  // Reads (GET) use direct reads, writes use transactions: the outage covers both.
+  const outage=()=>{throw Object.assign(new Error('Private infrastructure details'),{code:14});};
+  const h=await fixture();h.db.runTransaction=async()=>outage();h.db.snapshot=outage;h.db.query=outage;
   const protectedResponse=await h.load('src/app/api/owner/services/route.ts').GET(new Request('https://hairq.example.invalid/api/owner/services'));
   assert.equal(protectedResponse.status,503);assert.ok(!JSON.stringify(await protectedResponse.json()).includes('Private infrastructure'));
   const publicResponse=await h.load('src/app/api/public/[slug]/route.ts').GET(new Request('https://hairq.example.invalid/api/public/test-salon'),{params:Promise.resolve({slug:'test-salon'})});

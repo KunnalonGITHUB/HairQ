@@ -51,9 +51,12 @@ const NAV = [
 export function OwnerShell({
   children,
   user,
+  hiddenHrefs = [],
 }: {
   children: ReactNode;
   user: { name: string; salonName: string; salonSlug: string; email: string };
+  /** Pages switched off for this salon in the Superadmin Panel. */
+  hiddenHrefs?: string[];
 }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -62,9 +65,14 @@ export function OwnerShell({
 
   useEffect(() => setOpen(false), [pathname]);
 
+  // Waiting-count badge. Loaded once and refreshed on a timer, not again on
+  // every page change, so switching pages doesn't queue an extra heavy request.
   useEffect(() => {
     let alive = true;
+    let busy = false;
     const load = async () => {
+      if (busy) return;
+      busy = true;
       try {
         const res = await fetch("/api/owner/summary?days=7", { cache: "no-store" });
         if (!res.ok) return;
@@ -72,15 +80,20 @@ export function OwnerShell({
         if (alive) setWaiting(json.today?.waiting ?? 0);
       } catch {
         /* ignore */
+      } finally {
+        busy = false;
       }
     };
     load();
-    const id = setInterval(load, 15000);
+    const id = setInterval(() => document.visibilityState !== "hidden" && load(), 15000);
+    const onVisible = () => document.visibilityState === "visible" && load();
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [pathname]);
+  }, []);
 
   const logout = async () => {
     try {
@@ -117,7 +130,9 @@ export function OwnerShell({
       </div>
 
       <div className="thin-scroll flex-1 overflow-y-auto px-3 pb-4">
-        {NAV.map((section) => (
+        {NAV.map((group) => ({ ...group, items: group.items.filter((item) => !hiddenHrefs.includes(item.href)) }))
+          .filter((group) => group.items.length > 0)
+          .map((section) => (
           <div key={section.group} className="mb-4">
             <p className="px-2 pb-1.5 text-[10.5px] font-semibold uppercase tracking-[0.12em] text-faint">
               {section.group}

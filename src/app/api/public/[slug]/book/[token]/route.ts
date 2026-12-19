@@ -49,7 +49,7 @@ export async function GET(_request: Request, ctx: { params: Promise<{ slug: stri
         logoUrl: salon.logoUrl,
       },
     });
-  });
+  }, "read");
 }
 
 export async function DELETE(_request: Request, ctx: { params: Promise<{ slug: string; token: string }> }) {

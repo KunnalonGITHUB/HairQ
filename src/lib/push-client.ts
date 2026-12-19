@@ -58,6 +58,33 @@ function bufferToBase64Url(buffer: ArrayBuffer | null): string | null {
   return window.btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+/** Same key whatever base64 spelling it arrives in. */
+function sameKey(a: string, b: string): boolean {
+  const norm = (v: string) => v.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return norm(a) === norm(b);
+}
+
+let pendingPermission: Promise<NotificationPermission> | null = null;
+
+/**
+ * Starts the browser's permission prompt directly from the customer's tap
+ * (Join / Book). Browsers only show the prompt during a user gesture — Safari
+ * strictly — and that gesture is gone once the join/book request has gone over
+ * the network. ensurePushSubscription later reuses this answer instead of
+ * asking a second time.
+ */
+export function requestNotificationPermission(): void {
+  if (!pushSupported() || !isSecureContextOk()) return;
+  if (Notification.permission !== "default" || pendingPermission) return;
+  try {
+    pendingPermission = Promise.resolve(Notification.requestPermission()).catch(
+      () => Notification.permission,
+    );
+  } catch {
+    pendingPermission = null;
+  }
+}
+
 /** Registers (or reuses) the service worker and waits until it is active. */
 export async function ensureServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!pushSupported() || !isSecureContextOk()) return null;
@@ -144,6 +171,11 @@ export async function ensurePushSubscription(
   }
 
   let permission = Notification.permission;
+  if (permission === "default" && pendingPermission) {
+    // The prompt was already opened from the customer's tap; wait for that answer.
+    permission = await pendingPermission;
+    pendingPermission = null;
+  }
   if (permission === "default") {
     if (!interactive) return { ok: false, status: "dismissed", message: FRIENDLY.dismissed };
     try {
@@ -181,7 +213,7 @@ export async function ensurePushSubscription(
     // A subscription made with a different (rotated) VAPID key is unusable.
     if (subscription) {
       const current = bufferToBase64Url(subscription.options?.applicationServerKey ?? null);
-      if (current && current !== key) {
+      if (current && !sameKey(current, key)) {
         await subscription.unsubscribe().catch(() => undefined);
         subscription = null;
         reused = false;
@@ -200,6 +232,25 @@ export async function ensurePushSubscription(
   } catch {
     await persist(slug, customerId, prefs, null).catch(() => undefined);
     return { ok: false, status: "failed", message: FRIENDLY.failed };
+  }
+}
+
+/**
+ * A system notification raised by the open page itself (e.g. the live ticket
+ * noticing "You're next" while polling). Android Chrome rejects
+ * `new Notification()`, so it goes through the service worker. Skipped when
+ * this device has a push subscription: the server push already delivers the
+ * same alert, and showing both would buzz twice.
+ */
+export async function showLocalAlert(title: string, options: NotificationOptions): Promise<void> {
+  if (!pushSupported() || Notification.permission !== "granted") return;
+  try {
+    const registration = await navigator.serviceWorker.getRegistration("/");
+    if (!registration) return;
+    if (await registration.pushManager.getSubscription()) return;
+    await registration.showNotification(title, options);
+  } catch {
+    /* notifications unsupported — the in-app card is still shown */
   }
 }
 
@@ -225,9 +276,18 @@ export async function healPushSubscription(slug: string, customerId: number): Pr
     if (!registration) return;
     const browserSub = await registration.pushManager.getSubscription();
 
-    // Healthy when the server has keys AND the browser still holds the very
-    // same endpoint. Anything else means we must (re)subscribe.
-    if (json.pushReady && browserSub && browserSub.endpoint === json.pushEndpoint) return;
+    // Server push is switched off (no VAPID keys): nothing a re-subscribe can fix.
+    const key = await getVapidKey();
+    if (!key) return;
+
+    // Healthy when the server has keys, the browser still holds the very same
+    // endpoint, AND that endpoint was made with today's VAPID key. A key change
+    // on the server makes every push to the old subscription fail silently.
+    const browserKey = browserSub
+      ? bufferToBase64Url(browserSub.options?.applicationServerKey ?? null)
+      : null;
+    const keyMatches = !browserKey || sameKey(browserKey, key);
+    if (json.pushReady && browserSub && browserSub.endpoint === json.pushEndpoint && keyMatches) return;
 
     const prefs: PushPrefs = {
       queueOptIn: json.subscription?.queueOptIn ?? true,

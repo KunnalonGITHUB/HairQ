@@ -22,19 +22,31 @@ function clone(input) {
   return input;
 }
 class MemoryFirestore {
-  data=new Map(); versions=new Map(); retries=0; pushes=[];
-  doc(p) { return {path:p,get:async()=>this.snapshot(p)}; }
+  data=new Map(); versions=new Map(); retries=0; pushes=[]; reads={docs:0,queries:0,rows:0};
+  doc(p) { return {path:p,get:async()=>{this.reads.docs++;return this.snapshot(p);}}; }
+  async getAll(...refs) { this.reads.docs+=refs.length;return refs.map(ref=>this.snapshot(ref.path)); }
   collection(p) {
-    const build=(filter=null,ordering=null,count=null)=>({path:p,query:true,filter,ordering,count,
+    // Filters AND together like Firestore's; only the operators the app uses.
+    const build=(filters=[],ordering=null,count=null)=>({path:p,query:true,filters,ordering,count,
       doc:id=>this.doc(p+'/'+id),
-      where:(field,op,value)=> {assert.equal(op,'==');return build({field,value},ordering,count);},
-      orderBy:(field,direction)=>build(filter,{field,direction},count),limit:n=>build(filter,ordering,n),get:async()=>this.query({path:p,filter,ordering,count})});
+      where:(field,op,value)=> {assert.ok(['==','in','>=','<='].includes(op),`Unsupported operator ${op}`);if(op==='in')assert.ok(Array.isArray(value)&&value.length>0&&value.length<=30);return build([...filters,{field,op,value}],ordering,count);},
+      orderBy:(field,direction)=>build(filters,{field,direction},count),limit:n=>build(filters,ordering,n),get:async()=>{this.reads.queries++;return this.query({path:p,filters,ordering,count});}});
     return build();
   }
   snapshot(p) {return {exists:this.data.has(p),id:p.split('/').at(-1),data:()=>clone(this.data.get(p))};}
   query(q) {
     let rows=[...this.data].filter(([p])=>p.startsWith(q.path+'/')&&p.split('/').length===q.path.split('/').length+1);
-    if(q.filter)rows=rows.filter(([,data])=>data[q.filter.field]===q.filter.value);
+    const key=v=>v instanceof TestTimestamp?v.ms:v;
+    const matches=(data,{field,op,value})=> {
+      const actual=data[field];
+      if(op==='==')return actual===value;
+      if(op==='in')return value.includes(actual);
+      // Range filters match only values of the same type, as in Firestore.
+      if(actual==null||(actual instanceof TestTimestamp)!==(value instanceof TestTimestamp)||(!(value instanceof TestTimestamp)&&typeof actual!==typeof value))return false;
+      return op==='>='?key(actual)>=key(value):key(actual)<=key(value);
+    };
+    for(const filter of q.filters??[])rows=rows.filter(([,data])=>matches(data,filter));
+    this.reads.rows=(this.reads.rows??0)+rows.length;
     if(q.ordering)rows.sort(([,a],[,b])=>Math.sign(a[q.ordering.field]-b[q.ordering.field])*(q.ordering.direction==='desc'?-1:1));
     if(q.count!=null)rows=rows.slice(0,q.count);
     return {docs:rows.map(([p])=>this.snapshot(p))};
@@ -58,6 +70,9 @@ class MemoryFirestore {
     throw new Error('Test transaction retry limit exceeded');
   }
 }
+// A real, throwaway P-256 VAPID pair: the server now rejects keys that don't match.
+const vapid=crypto.createECDH('prime256v1');vapid.generateKeys();
+export const TEST_VAPID={publicKey:vapid.getPublicKey().toString('base64url'),privateKey:vapid.getPrivateKey().toString('base64url')};
 export function harness(options = {}) {
   const db=new MemoryFirestore(),cache=new Map();
   const session={uid:'test-uid',ownerId:1,salonId:1,name:'Test operator',email:'operator@example.invalid',role:'owner',salonName:'Test salon',salonSlug:'test-salon'};
@@ -68,7 +83,7 @@ export function harness(options = {}) {
     const {outputText}=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}});
     runInNewContext(outputText,{
       module:testModule,exports:testModule.exports,Date,Buffer,Response,Request,URL,Headers,Map,Set,Promise,structuredClone,console:{error(){},warn(){}},
-      process:{env:{VAPID_PUBLIC_KEY:'unit-test-public',VAPID_PRIVATE_KEY:'unit-test-private',...options.env},cwd:()=>process.cwd()},
+      process:{env:{VAPID_PUBLIC_KEY:TEST_VAPID.publicKey,VAPID_PRIVATE_KEY:TEST_VAPID.privateKey,...options.env},cwd:()=>process.cwd()},
       require(name) {
         if(name==='server-only')return {};
         if(name==='node:crypto')return crypto;
@@ -81,7 +96,7 @@ export function harness(options = {}) {
         if(!options.realAuth && name==='./auth-csrf')return {assertAuthMutation:async()=>{}};
         if(!options.realAuth && (name==='./auth'||name==='@/lib/auth'))return {getSessionUser:async()=>session,newToken:()=>crypto.randomBytes(16).toString('base64url')};
         if(name==='next/server')return {NextResponse:{json:Response.json}};
-        if(name==='web-push')return {setVapidDetails(){},sendNotification:async(subscription)=>{db.pushes.push(subscription);if(options.pushFailure)throw Object.assign(new Error('Simulated push failure'),{statusCode:options.pushFailure});}};
+        if(name==='web-push')return {setVapidDetails(...details){db.vapid=details;},sendNotification:async(subscription,payload,sendOptions)=>{db.pushes.push(subscription);(db.payloads??=[]).push({payload:JSON.parse(payload),options:sendOptions});if(options.pushFailure)throw Object.assign(new Error('Simulated push failure'),{statusCode:options.pushFailure,body:options.pushFailureBody??''});}};
         const candidate=name.startsWith('@/')?path.resolve('src',name.slice(2)):path.resolve(path.dirname(full),name);
         const resolved=existsSync(candidate+'.ts')?candidate+'.ts':candidate;
         return load(resolved);

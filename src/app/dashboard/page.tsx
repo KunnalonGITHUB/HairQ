@@ -1,5 +1,5 @@
 import { DashboardView } from "@/components/owner/dashboard-view";
-import { getPageSessionUser as getSessionUser } from "@/lib/auth";
+import { pageSessionUser as getSessionUser } from "@/lib/page-data";
 
 export default async function Page() {
   const user = await getSessionUser();

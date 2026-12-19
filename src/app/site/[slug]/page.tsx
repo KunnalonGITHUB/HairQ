@@ -9,12 +9,13 @@ import {
   brandVars,
   getActiveOffers,
   getHours,
-  getSalonBySlug,
   loadLiveQueue,
   openStatus,
 } from "@/lib/salon-data";
 import { DAY_NAMES, clockLabel, humanDuration, minutesToLabel, toMinutes } from "@/lib/time";
 import { salonWeekday } from "@/lib/salon-time";
+import { FeatureUnavailable } from "@/components/platform/feature-unavailable";
+import { pageFeatureDenial, pageSalonBySlug as getSalonBySlug } from "@/lib/page-data";
 
 export const dynamic = "force-dynamic";
 
@@ -42,6 +43,9 @@ export default async function SalonWebsite({ params }: { params: Promise<{ slug:
   const { slug } = await params;
   const salon = await getSalonBySlug(slug);
   if (!salon) notFound();
+  // Superadmin Panel: the website feature must be ON and the plan active.
+  const unavailable = await pageFeatureDenial(salon, "website");
+  if (unavailable) return <FeatureUnavailable message={unavailable} />;
 
   const [hours, live, services, team, offers] = await Promise.all([
     getHours(salon.id),

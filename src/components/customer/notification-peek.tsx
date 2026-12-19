@@ -57,7 +57,7 @@ export function NotificationPeek() {
   if (list.length === 0) return null;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-0 z-[80] flex justify-center px-3 pt-3">
+    <div className="pointer-events-none fixed inset-x-0 top-0 z-[80] flex justify-center px-3 pt-[max(12px,env(safe-area-inset-top))]">
       <div className="w-full max-w-md space-y-2">
         {list.map((item) => (
           <div key={item.id} className="rise pointer-events-auto">

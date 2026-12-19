@@ -12,5 +12,6 @@ export async function GET() {
       enabled: pushConfigured(),
       publicKey: pushConfigured() ? pushPublicKey() : null,
     }),
+    "read",
   );
 }

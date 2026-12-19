@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { getSessionUser, type SessionUser } from "./auth";
-import { RepositoryError, runTransaction } from "./firestore/store";
+import { RepositoryError, runReadScope, runTransaction } from "./firestore/store";
 import { FirebaseAccessError } from "./firebase/auth";
 import { FirebaseConfigurationError } from "./firebase/admin-env";
 import { assertAuthMutation } from "./auth-csrf";
+import { ownerApiDenial } from "./platform/access";
 
 // Firestore can retry transaction callbacks. Read each request body once.
 const requestBodies = new WeakMap<Request, Promise<unknown>>();
@@ -48,6 +49,9 @@ export async function withOwner(
     const user = await getSessionUser();
     if (!user) return fail("Your session has expired. Please sign in again.", 401);
     if (!["owner", "manager", "front_desk"].includes(user.role)) return fail("Salon access denied.", 403);
+    // Superadmin Panel: subscription status and per-salon feature switches.
+    const denial = await ownerApiDenial(user.salonId, request);
+    if (denial) return ok({ error: denial.message, code: denial.code }, denial.status);
     if (request) {
       await assertAuthMutation(request);
       const requested = new URL(request.url).searchParams.get("salonId");
@@ -55,7 +59,9 @@ export async function withOwner(
       const bodySalon = body && typeof body === "object" && "salonId" in body ? body.salonId : null;
       if ([requested, bodySalon].some(id => id != null && String(id) !== String(user.salonId))) return fail("Salon access denied.", 403);
     }
-    const response = await runTransaction(() => fn(user), user.salonId);
+    // Reads (GET/HEAD) need no transaction: no locks that would hold up writes.
+    const readOnly = request ? ["GET", "HEAD"].includes(request.method) : false;
+    const response = await (readOnly ? runReadScope(() => fn(user), user.salonId) : runTransaction(() => fn(user), user.salonId));
     response.headers.set("Cache-Control", "private, no-store");
     response.headers.set("Vary", "Cookie");
     return response;
@@ -69,9 +75,13 @@ export async function withOwner(
   }
 }
 
-export async function guarded(fn: () => Promise<Response>, useFirestore = true): Promise<Response> {
+/**
+ * `mode` "read" runs read-only handlers (public GETs) without a Firestore
+ * transaction; `true` wraps the handler in one; `false` uses no Firestore scope.
+ */
+export async function guarded(fn: () => Promise<Response>, mode: boolean | "read" = true): Promise<Response> {
   try {
-    return await (useFirestore ? runTransaction(fn) : fn());
+    return await (mode === "read" ? runReadScope(fn) : mode ? runTransaction(fn) : fn());
   } catch (err) {
     if (err instanceof FirebaseAccessError) return fail(err.message, err.status);
     if (err instanceof RepositoryError) return fail(err.message, err.status);

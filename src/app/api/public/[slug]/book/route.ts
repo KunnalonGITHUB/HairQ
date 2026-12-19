@@ -25,12 +25,15 @@ import {
   salonEndOfDay,
   salonWeekday,
 } from "@/lib/salon-time";
+import { publicFeatureDenial } from "@/lib/platform/access";
 
 export async function GET(request: Request, ctx: { params: Promise<{ slug: string }> }) {
   return guarded(async () => {
     const { slug } = await ctx.params;
     const salon = await getSalonBySlug(slug);
     if (!salon) return fail("We couldn't find that salon link.", 404);
+    const unavailable = await publicFeatureDenial(salon, "bookings");
+    if (unavailable) return fail(unavailable, 403);
 
     const url = new URL(request.url);
     const serviceId = Number(url.searchParams.get("serviceId"));
@@ -83,7 +86,7 @@ export async function GET(request: Request, ctx: { params: Promise<{ slug: strin
       service: { id: service.id, name: service.name, durationMin: service.durationMin, price: service.price },
       acceptingBookings: salon.acceptingBookings,
     });
-  });
+  }, "read");
 }
 
 export async function POST(request: Request, ctx: { params: Promise<{ slug: string }> }) {
@@ -91,6 +94,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ slug: stri
     const { slug } = await ctx.params;
     const salon = await getSalonBySlug(slug);
     if (!salon) return fail("We couldn't find that salon link.", 404);
+    const unavailable = await publicFeatureDenial(salon, "bookings");
+    if (unavailable) return fail(unavailable, 403);
     if (!salon.acceptingBookings) {
       return fail("This salon isn't taking online appointments right now.", 409);
     }

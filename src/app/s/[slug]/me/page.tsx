@@ -1,6 +1,6 @@
 import { notFound } from "next/navigation";
 import { MyVisits } from "@/components/customer/my-visits";
-import { getSalonBySlug } from "@/lib/salon-data";
+import { pageSalonBySlug as getSalonBySlug } from "@/lib/page-data";
 
 export const metadata = { title: "Your visits" };
 

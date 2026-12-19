@@ -84,7 +84,7 @@ export async function GET(_request: Request, ctx: { params: Promise<{ slug: stri
       },
       now: new Date().toISOString(),
     });
-  });
+  }, "read");
 }
 
 export async function PATCH(request: Request, ctx: { params: Promise<{ slug: string; token: string }> }) {

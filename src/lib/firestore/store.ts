@@ -1,7 +1,7 @@
 import "server-only";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { Timestamp, type Transaction, type DocumentReference } from "firebase-admin/firestore";
+import { Timestamp, type Transaction, type DocumentReference, type DocumentSnapshot, type Query, type QuerySnapshot } from "firebase-admin/firestore";
 import { getFirebaseFirestore } from "../firebase/admin";
 import type { EntityMap, EntityName } from "./entities";
 import { collectionNames, metadata } from "./schema-metadata";
@@ -13,14 +13,25 @@ export class RepositoryError extends Error {
 export type RecordRow = { id: number; salonId?: number; [key: string]: unknown };
 type Bucket = { rows: RecordRow[]; original: Map<number, RecordRow> };
 type Scope = {
-  transaction: Transaction; salonId: number | null;
+  /** Null for a read-only request scope: reads go straight to Firestore, with no locks or commit. */
+  transaction: Transaction | null; salonId: number | null;
   buckets: Map<EntityName, Promise<Bucket>>;
   counters: Record<string, number>; stateLoaded?: Promise<void>;
   pending: Map<string, { ref: DocumentReference; data: Record<string, unknown> | null }>;
   afterCommit: (() => Promise<unknown>)[];
+  /** Read-only scopes: per-request memo of filtered reads and salon lookups. */
+  memo?: Map<string, Promise<unknown>>;
 };
 const scopes = new AsyncLocalStorage<Scope>();
-export function inTransaction() { return Boolean(scopes.getStore()); }
+export function inTransaction() { return Boolean(scopes.getStore()?.transaction); }
+const readDoc=(scope:Scope|undefined,ref:DocumentReference):Promise<DocumentSnapshot>=>scope?.transaction?scope.transaction.get(ref):remember(scope,`doc|${ref.path}`,()=>ref.get());
+const readQuery=(scope:Scope|undefined,query:Query):Promise<QuerySnapshot>=>scope?.transaction?scope.transaction.get(query):query.get();
+/** Memoizes a read for the rest of a read-only request; elsewhere it simply runs. */
+function remember<T>(scope:Scope|undefined,key:string,load:()=>Promise<T>):Promise<T> {
+  if(!scope?.memo)return load();
+  if(!scope.memo.has(key))scope.memo.set(key,load());
+  return scope.memo.get(key) as Promise<T>;
+}
 const copy = <T>(input: T): T => structuredClone(input);
 export const digest = (input: string) => createHash("sha256").update(input).digest("hex");
 export function currentSalonId(): number {
@@ -61,6 +72,11 @@ async function ensureTenant(id: number) {
   scope.salonId=id;
   scope.stateLoaded ??= (async()=> {
     const db=getFirebaseFirestore();
+    if(!scope.transaction) {
+      // Read-only scope: the salon must exist; ID counters only matter for writes.
+      if(!(await readDoc(scope,db.doc(`salons/${id}`))).exists)throw new RepositoryError("Salon not found.",404);
+      return;
+    }
     const [salon,state]=await Promise.all([scope.transaction.get(db.doc(`salons/${id}`)),scope.transaction.get(db.doc(`salons/${id}/_meta/state`))]);
     if(!salon.exists)throw new RepositoryError("Salon not found.",404);
     scope.counters=(state.data()?.counters??{}) as Record<string,number>;
@@ -68,11 +84,21 @@ async function ensureTenant(id: number) {
   await scope.stateLoaded;
 }
 export async function readBucket<K extends EntityName>(table: K,salonId: number): Promise<Bucket> {
-  await ensureTenant(salonId);
   const scope=scopes.getStore();
-  const load=async():Promise<Bucket>=> {
+  if(scope&&!scope.transaction) {
+    // Read-only scope: check the tenant alongside the read instead of before it.
+    assertSalonId(salonId);
+    if(!scope.buckets.has(table))scope.buckets.set(table,Promise.all([ensureTenant(salonId),loadBucket(table,salonId,scope)]).then(([,bucket])=>bucket));
+    return scope.buckets.get(table)!;
+  }
+  await ensureTenant(salonId);
+  if(!scope)return loadBucket(table,salonId,scope);
+  if(!scope.buckets.has(table))scope.buckets.set(table,loadBucket(table,salonId,scope));
+  return scope.buckets.get(table)!;
+}
+async function loadBucket(table: EntityName,salonId: number,scope: Scope|undefined): Promise<Bucket> {
     const db=getFirebaseFirestore();
-    const get=async(ref: DocumentReference)=>scope?scope.transaction.get(ref):ref.get();
+    const get=(ref: DocumentReference)=>readDoc(scope,ref);
     let rows:RecordRow[];
     if(table==='salons') {
       const doc=await get(db.doc(`salons/${salonId}`));rows=doc.exists?[decode<RecordRow>(doc.data())]:[];
@@ -83,7 +109,7 @@ export async function readBucket<K extends EntityName>(table: K,salonId: number)
       const customers=await readBucket('customers',salonId);
       const groups=await Promise.all(customers.rows.map(async(customer)=> {
         const query=db.collection(`salons/${salonId}/customers/${customer.id}/pushSubscriptions`);
-        const snapshot=scope?await scope.transaction.get(query):await query.get();
+        const snapshot=await readQuery(scope,query);
         return snapshot.docs.map(doc=> {
           const row=decode<RecordRow>(doc.data());
           if(String(row.id)!==doc.id||row.customerId!==customer.id)throw new RepositoryError("Invalid subscription ownership data.",500);
@@ -92,7 +118,7 @@ export async function readBucket<K extends EntityName>(table: K,salonId: number)
       }));rows=groups.flat();
     }else {
       const query=db.collection(`salons/${salonId}/${collectionNames[table]}`);
-      const snapshot=scope?await scope.transaction.get(query):await query.get();
+      const snapshot=await readQuery(scope,query);
       rows=snapshot.docs.map(doc=> {
         const row=decode<RecordRow>(doc.data());
         if(doc.id!==String(table==='workingHours'?row.dayOfWeek:row.id))throw new RepositoryError("Invalid document identifier in tenant data.",500);
@@ -104,24 +130,128 @@ export async function readBucket<K extends EntityName>(table: K,salonId: number)
     if(new Set(rows.map(row=>row.id)).size!==rows.length)throw new RepositoryError("Duplicate identifiers in tenant data.",500);
     try { for(const row of rows)validateShape(table,row); }
     catch { throw new RepositoryError("This salon's data needs migration validation.",500); }
-    return {rows,original:new Map(rows.map(row=>[row.id,copy(row)]))};
-  };
-  if(!scope)return load();
-  if(!scope.buckets.has(table))scope.buckets.set(table,load());
-  return scope.buckets.get(table)!;
+    // Change tracking copies are only needed where writes can be committed.
+    return {rows,original:scope?.transaction?new Map(rows.map(row=>[row.id,copy(row)])):new Map()};
 }
-export async function listRows<K extends EntityName>(table:K,salonId:number):Promise<EntityMap[K][]> {
-  const bucket=await readBucket(table,salonId);
+function toDtos<K extends EntityName>(table:K,rows:RecordRow[]):EntityMap[K][] {
   // Public DTOs exclude migration-only serviceLinks, bookingId, queueId, etc.
   const names=metadata[table].map(field=>field.name);
-  return bucket.rows.map(row=>Object.fromEntries(names.map(name=>[name,row[name]??null]))) as unknown as EntityMap[K][];
+  return rows.map(row=>Object.fromEntries(names.map(name=>[name,row[name]??null]))) as unknown as EntityMap[K][];
+}
+export async function listRows<K extends EntityName>(table:K,salonId:number):Promise<EntityMap[K][]> {
+  return toDtos(table,(await readBucket(table,salonId)).rows);
+}
+
+/* ------------------------------------------------------------------------
+ * Filtered reads. Outside write transactions a query can ask Firestore for
+ * just the documents that can match (one indexed field) instead of loading
+ * the whole collection. Callers still apply their full filter in memory, so
+ * results are identical; only the amount read changes. Write transactions
+ * keep whole-collection buckets, which their validation and change
+ * tracking rely on.
+ * ---------------------------------------------------------------------- */
+export type Primitive = string | number | boolean;
+export type Pushdown =
+  | { kind: "id"; value: number }
+  | { kind: "eq"; field: string; value: Primitive }
+  | { kind: "in"; field: string; values: Primitive[] }
+  | { kind: "range"; field: string; min?: Date; max?: Date };
+
+/** Collections whose document ID is the row's `id`, so rows can be read by ID. */
+const ID_DOCUMENTS = new Set<EntityName>(["services","staff","customers","queueEntries","bookings","visits","offers","campaigns","notifications"]);
+export function pushdownTables(table: EntityName): "full" | "customer" | null {
+  if (ID_DOCUMENTS.has(table)) return "full";
+  // Subscriptions live under each customer: only a customer filter narrows them.
+  if (table === "pushSubscriptions") return "customer";
+  return null;
+}
+/** Filtered reads are used outside write transactions, unless the whole collection is already loaded. */
+export function canPushDown(table: EntityName): boolean {
+  const scope = scopes.getStore();
+  if (!scope) return true;
+  return !scope.transaction && !scope.buckets.has(table);
+}
+function checkRows(table: EntityName, salonId: number, rows: RecordRow[]) {
+  if(rows.some(row=>row.salonId!==undefined&&row.salonId!==salonId))throw new RepositoryError("Invalid tenant data.",500);
+  if(new Set(rows.map(row=>row.id)).size!==rows.length)throw new RepositoryError("Duplicate identifiers in tenant data.",500);
+  try { for(const row of rows)validateShape(table,row); }
+  catch { throw new RepositoryError("This salon's data needs migration validation.",500); }
+}
+function rowsFromDocs(docs: DocumentSnapshot[]): RecordRow[] {
+  return docs.filter(doc=>doc.exists).map(doc=> {
+    const row=decode<RecordRow>(doc.data());
+    if(doc.id!==String(row.id))throw new RepositoryError("Invalid document identifier in tenant data.",500);
+    return row;
+  });
+}
+async function loadSubscriptions(salonId: number, customerIds: Primitive[]): Promise<RecordRow[]> {
+  const db=getFirebaseFirestore();
+  const ids=[...new Set(customerIds)].filter((id): id is number=>typeof id==="number"&&Number.isSafeInteger(id)&&id>0);
+  if(!ids.length)return [];
+  // Same rule as the full read: only subscriptions of customers that exist.
+  const customers=await db.getAll(...ids.map(id=>db.doc(`salons/${salonId}/customers/${id}`)));
+  const existing=ids.filter((_,i)=>customers[i]?.exists);
+  const groups=await Promise.all(existing.map(async customerId=> {
+    const snapshot=await db.collection(`salons/${salonId}/customers/${customerId}/pushSubscriptions`).get();
+    return snapshot.docs.map(doc=> {
+      const row=decode<RecordRow>(doc.data());
+      if(String(row.id)!==doc.id||row.customerId!==customerId)throw new RepositoryError("Invalid subscription ownership data.",500);
+      return row;
+    });
+  }));
+  return groups.flat();
+}
+async function loadFiltered(table: EntityName, salonId: number, filter: Pushdown): Promise<RecordRow[]> {
+  const db=getFirebaseFirestore();
+  if(table==="pushSubscriptions") {
+    if((filter.kind!=="eq"&&filter.kind!=="in")||filter.field!=="customerId")throw new RepositoryError("Unsupported subscription filter.",500);
+    return loadSubscriptions(salonId,filter.kind==="eq"?[filter.value]:filter.values);
+  }
+  const path=`salons/${salonId}/${collectionNames[table]}`;
+  if(filter.kind==="id")return rowsFromDocs([await db.doc(`${path}/${filter.value}`).get()]);
+  let query:Query=db.collection(path);
+  if(filter.kind==="eq")query=query.where(filter.field,"==",filter.value);
+  else if(filter.kind==="in")query=query.where(filter.field,"in",filter.values);
+  else {
+    if(filter.min)query=query.where(filter.field,">=",encode(filter.min));
+    if(filter.max)query=query.where(filter.field,"<=",encode(filter.max));
+  }
+  return rowsFromDocs((await query.get()).docs);
+}
+/** Rows that may match `filter` (a superset of the caller's full condition), as DTOs. */
+export async function listRowsWhere<K extends EntityName>(table:K,salonId:number,filter:Pushdown):Promise<EntityMap[K][]> {
+  assertSalonId(salonId);
+  const scope=scopes.getStore();
+  const key=`${table}|${salonId}|${JSON.stringify(filter,(_k,v)=>v instanceof Date?v.getTime():v)}`;
+  const load=async()=> {
+    const [,rows]=await Promise.all([ensureTenant(salonId),loadFiltered(table,salonId,filter)]);
+    checkRows(table,salonId,rows);
+    return rows;
+  };
+  return toDtos(table,await remember(scope,key,load));
+}
+/** Rows with these IDs (for joins), as DTOs. */
+export async function listRowsByIds<K extends EntityName>(table:K,salonId:number,ids:number[]):Promise<EntityMap[K][]> {
+  assertSalonId(salonId);
+  const unique=[...new Set(ids)].filter(id=>Number.isSafeInteger(id)&&id>0).sort((a,b)=>a-b);
+  if(!unique.length) { await ensureTenant(salonId); return []; }
+  const scope=scopes.getStore();
+  const load=async()=> {
+    const db=getFirebaseFirestore();const path=`salons/${salonId}/${collectionNames[table]}`;
+    const chunks:number[][]=[];for(let i=0;i<unique.length;i+=300)chunks.push(unique.slice(i,i+300));
+    const [,groups]=await Promise.all([ensureTenant(salonId),Promise.all(chunks.map(chunk=>db.getAll(...chunk.map(id=>db.doc(`${path}/${id}`)))))]);
+    const rows=rowsFromDocs(groups.flat());
+    checkRows(table,salonId,rows);
+    return rows;
+  };
+  return toDtos(table,await remember(scope,`${table}|${salonId}|ids|${unique.join(",")}`,load));
 }
 export async function rootSalons(field?:string,value?:unknown) {
   const db=getFirebaseFirestore();const scope=scopes.getStore();
   if(scope?.salonId && !field)return listRows('salons',scope.salonId);
   if(field==='id'&&typeof value==='number')return listRows('salons',value);
   const query=field?db.collection('salons').where(field,'==',value):db.collection('salons').orderBy('id','desc').limit(1);
-  const snapshot=scope?await scope.transaction.get(query):await query.get();
+  const snapshot=await remember(scope,`salons|${field??''}|${typeof value}|${String(value)}`,()=>readQuery(scope,query));
   return snapshot.docs.map(doc=> {
     const row=decode<EntityMap['salons']>(doc.data());
     if(String(row.id)!==doc.id)throw new RepositoryError("Invalid salon identifier.",500);
@@ -155,17 +285,20 @@ export function validateShape(table:EntityName,row:RecordRow) {
   }
 }
 export async function mutate<T>(salonId:number,fn:()=>Promise<T>):Promise<T> {
-  if(scopes.getStore()) {await ensureTenant(salonId);return fn();}
+  const scope=scopes.getStore();
+  // A write requested from a read-only scope gets its own transaction.
+  if(scope&&!scope.transaction)return scopes.exit(()=>runTransaction(fn,salonId));
+  if(scope) {await ensureTenant(salonId);return fn();}
   return runTransaction(fn,salonId);
 }
 export async function afterCommit(fn:()=>Promise<unknown>) {
   const scope=scopes.getStore();
-  if(scope)scope.afterCommit.push(fn);else await fn();
+  if(scope?.transaction)scope.afterCommit.push(fn);else await fn();
 }
 export async function readRegistry(path:string):Promise<Record<string,unknown>|null> {
   const ref=getFirebaseFirestore().doc(path);const scope=scopes.getStore();
   const pending=scope?.pending.get(path);if(pending)return pending.data;
-  const doc=scope?await scope.transaction.get(ref):await ref.get();return doc.exists?doc.data()!:null;
+  const doc=await readDoc(scope,ref);return doc.exists?doc.data()!:null;
 }
 function stageRegistry(path:string,data:Record<string,unknown>|null) {
   const scope=scopes.getStore()!;scope.pending.set(path,{ref:getFirebaseFirestore().doc(path),data});
@@ -175,6 +308,7 @@ async function uniqueRegistry(path:string,data:Record<string,unknown>,matches:(e
   stageRegistry(path,data);
 }
 async function prepareWrites(scope:Scope) {
+  const transaction=scope.transaction!;
   // Staff/service mappings live on staff documents and retain link IDs for API compatibility.
   const links=scope.buckets.has('staffServices')?await scope.buckets.get('staffServices')!:null;
   if(links && (links.rows.length!==links.original.size || links.rows.some(row=>JSON.stringify(row)!==JSON.stringify(links.original.get(row.id))))) {
@@ -195,7 +329,7 @@ async function prepareWrites(scope:Scope) {
   for(const {table,old,row}of changes) {
     if(table==='salons' && old?.slug!==row?.slug) {
       if(row) {
-        const existing=await scope.transaction.get(getFirebaseFirestore().collection('salons').where('slug','==',row.slug));
+        const existing=await transaction.get(getFirebaseFirestore().collection('salons').where('slug','==',row.slug));
         if(existing.docs.some(doc=>doc.data().id!==row.id))throw new RepositoryError("That salon link is already in use.",409);
         await uniqueRegistry(`salonSlugs/${row.slug}`,{salonId:row.id},e=>e.salonId===row.id);
       }
@@ -216,13 +350,27 @@ async function prepareWrites(scope:Scope) {
   // All transaction reads are complete before this point.
   for(const {table,old,row}of changes) {
     const ref=documentRef(table,scope.salonId!,row??old!);
-    if(row)scope.transaction.set(ref,encode(row) as Record<string,unknown>);else scope.transaction.delete(ref);
+    if(row)transaction.set(ref,encode(row) as Record<string,unknown>);else transaction.delete(ref);
   }
-  for(const {ref,data}of scope.pending.values())if(data)scope.transaction.set(ref,data);else scope.transaction.delete(ref);
-  if(changes.length)scope.transaction.set(getFirebaseFirestore().doc(`salons/${scope.salonId}/_meta/state`),{counters:scope.counters,updatedAt:Timestamp.now()});
+  for(const {ref,data}of scope.pending.values())if(data)transaction.set(ref,data);else transaction.delete(ref);
+  if(changes.length)transaction.set(getFirebaseFirestore().doc(`salons/${scope.salonId}/_meta/state`),{counters:scope.counters,updatedAt:Timestamp.now()});
+}
+/**
+ * Runs read-only work (GET requests) without a Firestore transaction: no
+ * locks that would hold up owners' and customers' writes, no begin/commit
+ * round trips. Reads are memoized for the request. Any write inside still
+ * commits through its own transaction (see mutate).
+ */
+export async function runReadScope<T>(fn:()=>Promise<T>,salonId?:number):Promise<T> {
+  if(scopes.getStore())return fn();
+  if(salonId!==undefined)assertSalonId(salonId);
+  const scope:Scope={transaction:null,salonId:salonId??null,buckets:new Map(),counters:{},pending:new Map(),afterCommit:[],memo:new Map()};
+  return scopes.run(scope,fn);
 }
 export async function runTransaction<T>(fn:()=>Promise<T>,salonId?:number):Promise<T> {
-  if(scopes.getStore())return fn();
+  const current=scopes.getStore();
+  if(current&&!current.transaction)return scopes.exit(()=>runTransaction(fn,salonId));
+  if(current)return fn();
   let committedEffects:(()=>Promise<unknown>)[]=[];
   const result=await getFirebaseFirestore().runTransaction(async transaction=> {
     // A discarded attempt must never leave effects for a later failed attempt.

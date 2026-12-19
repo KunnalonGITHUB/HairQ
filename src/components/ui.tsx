@@ -35,7 +35,8 @@ export function toast(text: string, tone: "ok" | "err" = "ok") {
   }, 3600);
 }
 
-export function Toaster() {
+/** `positionClassName` replaces the default bottom offset (the customer app lifts it above its tab bar). */
+export function Toaster({ positionClassName = "bottom-4" }: { positionClassName?: string } = {}) {
   const [items, setItems] = useState<Toast[]>([]);
   useEffect(() => {
     listeners.add(setItems);
@@ -44,7 +45,12 @@ export function Toaster() {
     };
   }, []);
   return (
-    <div className="pointer-events-none fixed bottom-4 left-1/2 z-[70] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 flex-col gap-2 sm:left-auto sm:right-5 sm:translate-x-0">
+    <div
+      className={cx(
+        "pointer-events-none fixed left-1/2 z-[70] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 flex-col gap-2 sm:left-auto sm:right-5 sm:translate-x-0",
+        positionClassName,
+      )}
+    >
       {items.map((t) => (
         <div
           key={t.id}
@@ -281,25 +287,39 @@ export function Segmented<T extends string>({
 
 /* ------------------------------------------------------------------ hooks */
 
-export function usePoll<T>(url: string | null, intervalMs = 5000) {
+/**
+ * Polls `url` every `intervalMs`. A tick is skipped while the previous request
+ * is still running, so slow responses never pile up and starve navigation.
+ * While the page is hidden, ticks pause (it refreshes as soon as it is shown
+ * again) unless `background` is set, for screens that must keep watching.
+ */
+export function usePoll<T>(url: string | null, intervalMs = 5000, { background = false }: { background?: boolean } = {}) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const mounted = useRef(true);
+  const inFlight = useRef(0);
+  const started = useRef(0);
+  const applied = useRef(0);
 
   const load = useCallback(async () => {
     if (!url) return;
+    const id = ++started.current;
+    inFlight.current++;
     try {
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = (await res.json()) as T;
-      if (mounted.current) {
+      // An older response that lands after a newer one must not overwrite it.
+      if (mounted.current && id > applied.current) {
+        applied.current = id;
         setData(json);
         setError(null);
       }
     } catch {
-      if (mounted.current) setError("We couldn't reach the salon just now. Retrying…");
+      if (mounted.current && id > applied.current) setError("We couldn't reach the salon just now. Retrying…");
     } finally {
+      inFlight.current--;
       if (mounted.current) setLoading(false);
     }
   }, [url]);
@@ -307,15 +327,19 @@ export function usePoll<T>(url: string | null, intervalMs = 5000) {
   useEffect(() => {
     mounted.current = true;
     load();
-    const id = setInterval(load, intervalMs);
-    const onVisible = () => document.visibilityState === "visible" && load();
+    const id = setInterval(() => {
+      if (inFlight.current > 0) return;
+      if (!background && document.visibilityState === "hidden") return;
+      load();
+    }, intervalMs);
+    const onVisible = () => document.visibilityState === "visible" && inFlight.current === 0 && load();
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       mounted.current = false;
       clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [load, intervalMs]);
+  }, [load, intervalMs, background]);
 
   return { data, error, loading, refresh: load };
 }

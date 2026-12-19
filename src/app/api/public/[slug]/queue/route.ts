@@ -14,12 +14,15 @@ import {
   upsertCustomer,
 } from "@/lib/salon-data";
 import { syncQueueNotifications } from "@/lib/queue-actions";
+import { publicFeatureDenial } from "@/lib/platform/access";
 
 export async function POST(request: Request, ctx: { params: Promise<{ slug: string }> }) {
   return guarded(async () => {
     const { slug } = await ctx.params;
     const salon = await getSalonBySlug(slug);
     if (!salon) return fail("We couldn't find that salon link.", 404);
+    const unavailable = await publicFeatureDenial(salon, "live_queue");
+    if (unavailable) return fail(unavailable, 403);
 
     if (salon.queueStatus === "paused") {
       return fail("The queue is paused right now. Please try again in a few minutes or book a slot.", 409);

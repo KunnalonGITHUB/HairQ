@@ -1,8 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
-import { IconBell, IconX } from "@/components/icons";
+import { tabBarVisible } from "@/components/customer/app-shell";
+import { IconBell, IconChevronLeft, IconX } from "@/components/icons";
 import { cx } from "@/components/ui";
 import { readProfile } from "@/lib/local-identity";
 import { ensureServiceWorker, healPushSubscription } from "@/lib/push-client";
@@ -12,10 +14,12 @@ export function SalonMark({
   name,
   logoUrl,
   size = 40,
+  className,
 }: {
   name: string;
   logoUrl?: string | null;
   size?: number;
+  className?: string;
 }) {
   const label = name
     .split(" ")
@@ -23,21 +27,27 @@ export function SalonMark({
     .slice(0, 2)
     .map((w) => w[0]?.toUpperCase())
     .join("");
+  const radius = Math.round(size * 0.28);
   if (logoUrl) {
-    // eslint-disable-next-line @next/next/no-img-element
     return (
+      // eslint-disable-next-line @next/next/no-img-element
       <img
         src={logoUrl}
         alt={name}
-        style={{ width: size, height: size }}
-        className="shrink-0 rounded-xl border border-line object-cover"
+        style={{ width: size, height: size, borderRadius: radius }}
+        className={cx("shrink-0 border border-line bg-surface object-cover", className)}
       />
     );
   }
   return (
     <span
-      style={{ width: size, height: size, background: "var(--brand)", fontSize: size * 0.38 }}
-      className="grid shrink-0 place-items-center rounded-xl font-semibold tracking-tight text-white"
+      role="img"
+      aria-label={name}
+      style={{ width: size, height: size, borderRadius: radius, fontSize: size * 0.38 }}
+      className={cx(
+        "grid shrink-0 place-items-center bg-[var(--brand)] font-semibold tracking-tight text-[var(--brand-fg)]",
+        className,
+      )}
     >
       {label || "S"}
     </span>
@@ -51,6 +61,8 @@ export function SalonTopBar({
   openLabel,
   open,
   back,
+  title,
+  revealAfterId,
 }: {
   slug: string;
   name: string;
@@ -58,8 +70,13 @@ export function SalonTopBar({
   openLabel?: string;
   open?: boolean;
   back?: { href: string; label: string };
+  /** Screen title shown in the bar on inner screens. */
+  title?: string;
+  /** Home: keep the bar quiet until the element with this id scrolls away. */
+  revealAfterId?: string;
 }) {
   const [unread, setUnread] = useState(0);
+  const [revealed, setRevealed] = useState(!revealAfterId);
 
   useEffect(() => {
     const profile = readProfile(slug);
@@ -77,73 +94,101 @@ export function SalonTopBar({
       }
     };
     load();
-    const id = setInterval(load, 20000);
+    // The badge only matters on screen; refresh as soon as the page is shown again.
+    const id = setInterval(() => document.visibilityState !== "hidden" && load(), 20000);
+    const onVisible = () => document.visibilityState === "visible" && load();
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       alive = false;
       clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
     };
   }, [slug]);
 
+  useEffect(() => {
+    if (!revealAfterId) return;
+    const target = document.getElementById(revealAfterId);
+    if (!target || typeof IntersectionObserver === "undefined") {
+      setRevealed(true);
+      return;
+    }
+    const io = new IntersectionObserver(([e]) => setRevealed(!e.isIntersecting), {
+      rootMargin: "-56px 0px 0px 0px",
+    });
+    io.observe(target);
+    return () => io.disconnect();
+  }, [revealAfterId]);
+
   return (
-    <header className="sticky top-0 z-40 border-b border-line bg-paper/90 backdrop-blur-md">
-      <div className="mx-auto flex max-w-xl items-center gap-3 px-4 py-3">
+    <header
+      className={cx(
+        "pt-safe sticky top-0 z-40 transition-[background-color,border-color] duration-200",
+        revealed ? "border-b border-line bg-paper/88 backdrop-blur-xl" : "border-b border-transparent bg-paper",
+      )}
+    >
+      <div className="mx-auto flex h-14 max-w-xl items-center gap-2 px-2 sm:px-4">
         {back ? (
           <Link
             href={back.href}
-            className="-ml-1 flex items-center gap-1 rounded-lg px-2 py-1.5 text-[13px] font-medium text-muted transition-colors hover:text-ink"
+            aria-label={back.label === "Back" ? "Back" : `Back to ${back.label.toLowerCase()}`}
+            className="tap grid h-11 w-11 shrink-0 place-items-center rounded-full text-ink hover:bg-black/5"
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
-              <path d="m15 18-6-6 6-6" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            {back.label}
+            <IconChevronLeft width={22} height={22} strokeWidth={2} />
           </Link>
         ) : (
-          <Link href={`/s/${slug}`} className="flex min-w-0 items-center gap-2.5">
-            <SalonMark name={name} logoUrl={logoUrl} size={34} />
+          <span className="w-2 shrink-0" />
+        )}
+
+        {title ? (
+          <h1 className="min-w-0 flex-1 truncate text-[16px] font-semibold tracking-[-0.01em]">{title}</h1>
+        ) : (
+          <Link
+            href={`/s/${slug}`}
+            className={cx(
+              "flex min-w-0 flex-1 items-center gap-2.5 transition-opacity duration-200",
+              revealed ? "opacity-100" : "pointer-events-none opacity-0",
+            )}
+            aria-hidden={!revealed}
+            tabIndex={revealed ? undefined : -1}
+          >
+            <SalonMark name={name} logoUrl={logoUrl} size={32} />
             <span className="min-w-0">
-              <span className="block truncate text-[15px] font-semibold leading-tight tracking-[-0.01em]">
-                {name}
-              </span>
+              <span className="block truncate text-[15px] font-semibold leading-tight tracking-[-0.01em]">{name}</span>
               {openLabel ? (
-                <span className="flex items-center gap-1.5 text-[11.5px] leading-tight text-muted">
-                  <span
-                    className={cx(
-                      "inline-block h-1.5 w-1.5 rounded-full",
-                      open ? "bg-pine live-dot" : "bg-faint",
-                    )}
-                  />
-                  {openLabel}
+                <span className="flex items-center gap-1.5 text-[12px] leading-tight text-muted">
+                  <span className={cx("inline-block h-1.5 w-1.5 rounded-full", open ? "bg-pine" : "bg-faint")} />
+                  <span className="truncate">{openLabel}</span>
                 </span>
               ) : null}
             </span>
           </Link>
         )}
-        <div className="ml-auto flex items-center gap-1">
-          <Link
-            href={`/s/${slug}/me`}
-            className="relative grid h-9 w-9 place-items-center rounded-lg text-ink-2 transition-colors hover:bg-black/5"
-            aria-label="Your visits and updates"
-          >
-            <IconBell width={18} height={18} />
-            {unread > 0 ? (
-              <span
-                className="num absolute right-1 top-1 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-bold text-white"
-                style={{ background: "var(--brand)" }}
-              >
-                {unread}
-              </span>
-            ) : null}
-          </Link>
-        </div>
+
+        <Link
+          href={`/s/${slug}/me#updates`}
+          className="tap relative ml-auto grid h-11 w-11 shrink-0 place-items-center rounded-full text-ink-2 hover:bg-black/5"
+          aria-label={unread > 0 ? `Updates, ${unread} unread` : "Updates"}
+        >
+          <IconBell width={21} height={21} />
+          {unread > 0 ? (
+            <span
+              className="num absolute right-1.5 top-1.5 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-[var(--brand)] px-1 text-[10.5px] font-bold text-[var(--brand-fg)] ring-2 ring-paper"
+              aria-hidden="true"
+            >
+              {unread > 9 ? "9+" : unread}
+            </span>
+          ) : null}
+        </Link>
       </div>
     </header>
   );
 }
 
-export function PwaBoot({ slug }: { slug: string }) {
+/** `name` and `logoUrl` come from the server-rendered layout, so no extra request is needed. */
+export function PwaBoot({ slug, name, logoUrl }: { slug: string; name: string; logoUrl: string | null }) {
   const { canPrompt, installed, iosManual } = useInstallState();
+  const pathname = usePathname();
   const [show, setShow] = useState(false);
-  const [name, setName] = useState("");
 
   // Service worker + push self-healing. Runs once per salon page load.
   useEffect(() => {
@@ -168,11 +213,6 @@ export function PwaBoot({ slug }: { slug: string }) {
         }).catch(() => undefined);
       }
     })();
-
-    fetch(`/api/public/${slug}`, { cache: "no-store" })
-      .then((r) => r.json())
-      .then((d: { salon?: { name?: string } }) => !cancelled && setName(d.salon?.name ?? ""))
-      .catch(() => undefined);
 
     return () => {
       cancelled = true;
@@ -205,18 +245,26 @@ export function PwaBoot({ slug }: { slug: string }) {
     setShow(false);
   };
 
-  if (!show || !name || installed) return null;
+  // Never interrupt the join or booking flow; wait for a screen with the tab bar.
+  if (!show || !name || installed || !tabBarVisible(pathname, slug)) return null;
 
   return (
-    <div className="fixed inset-x-0 bottom-0 z-50 px-3 pb-3">
-      <div className="rise mx-auto flex max-w-xl items-start gap-3 rounded-2xl border border-line bg-surface p-3.5 shadow-[0_16px_40px_-20px_rgba(25,20,17,.45)]">
-        <SalonMark name={name} size={38} />
+    <div
+      className="fixed inset-x-0 z-50 px-3"
+      style={{ bottom: "calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 10px)" }}
+    >
+      <div
+        role="dialog"
+        aria-label={`Add ${name} to your home screen`}
+        className="sheet-in mx-auto flex max-w-xl items-start gap-3 rounded-[20px] border border-line bg-surface p-4 shadow-[var(--shadow-float)]"
+      >
+        <SalonMark name={name} logoUrl={logoUrl} size={44} />
         <div className="min-w-0 flex-1">
-          <p className="text-[13.5px] font-semibold leading-snug">Add {name} to your phone</p>
-          <p className="mt-0.5 text-[12.5px] leading-snug text-muted">
-            Faster access, live queue updates and offers — no app store needed.
+          <p className="text-[15px] font-semibold leading-snug">Get the {name} app</p>
+          <p className="mt-0.5 text-[13px] leading-snug text-muted">
+            One tap to the live queue, turn alerts and offers. No app store needed.
           </p>
-          <div className="mt-2.5 flex items-center gap-2">
+          <div className="mt-3 flex flex-wrap items-center gap-2">
             {canPrompt ? (
               <button
                 className="btn btn-brand btn-sm"
@@ -228,16 +276,15 @@ export function PwaBoot({ slug }: { slug: string }) {
                 Add to home screen
               </button>
             ) : (
-              <span className="text-[12px] text-muted">
+              <span className="text-[13px] leading-snug text-ink-2">
                 {iosManual ? (
                   <>
-                    Tap <span className="font-medium text-ink-2">Share</span> →{" "}
-                    <span className="font-medium text-ink-2">Add to Home Screen</span>
+                    Tap <span className="font-semibold">Share</span>, then{" "}
+                    <span className="font-semibold">Add to Home Screen</span>
                   </>
                 ) : (
                   <>
-                    Tap your browser menu →{" "}
-                    <span className="font-medium text-ink-2">Add to Home Screen</span>
+                    Open your browser menu, then <span className="font-semibold">Add to Home screen</span>
                   </>
                 )}
               </span>
@@ -247,8 +294,12 @@ export function PwaBoot({ slug }: { slug: string }) {
             </button>
           </div>
         </div>
-        <button onClick={dismiss} aria-label="Dismiss" className="-mr-1 -mt-1 p-1 text-faint hover:text-ink">
-          <IconX width={15} height={15} />
+        <button
+          onClick={dismiss}
+          aria-label="Dismiss"
+          className="tap -mr-2 -mt-2 grid h-10 w-10 shrink-0 place-items-center rounded-full text-faint hover:bg-black/5 hover:text-ink"
+        >
+          <IconX width={17} height={17} />
         </button>
       </div>
     </div>

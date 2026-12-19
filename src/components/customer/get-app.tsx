@@ -29,7 +29,7 @@ export function GetAppButton({
   slug: string;
   salonName: string;
   className?: string;
-  variant?: "quiet" | "brand";
+  variant?: "quiet" | "brand" | "overlay";
 }) {
   const { canPrompt, installed, iosManual } = useInstallState();
   const [showHelp, setShowHelp] = useState(false);
@@ -40,11 +40,14 @@ export function GetAppButton({
     return (
       <span
         className={cx(
-          "inline-flex items-center gap-1.5 rounded-lg border border-line bg-paper-2 px-2.5 py-1.5 text-[12.5px] font-medium text-muted",
+          "inline-flex h-9 items-center gap-1.5 rounded-full px-3 text-[13px] font-semibold",
+          variant === "overlay"
+            ? "bg-white/90 text-ink shadow-sm backdrop-blur"
+            : "border border-line bg-paper-2 text-muted",
           className,
         )}
       >
-        <IconCheck width={13} height={13} className="text-pine" />
+        <IconCheck width={14} height={14} className="text-pine" />
         App added
       </span>
     );
@@ -74,10 +77,15 @@ export function GetAppButton({
       <button
         type="button"
         onClick={onClick}
-        className={cx("btn btn-sm", variant === "brand" ? "btn-brand" : "btn-quiet", className)}
+        className={cx(
+          variant === "overlay"
+            ? "tap inline-flex h-9 items-center gap-1.5 rounded-full bg-white/90 px-3.5 text-[13px] font-semibold text-ink shadow-sm backdrop-blur hover:bg-white"
+            : cx("btn btn-sm", variant === "brand" ? "btn-brand" : "btn-quiet"),
+          className,
+        )}
       >
-        <IconDownload width={14} height={14} />
-        Get App
+        <IconDownload width={15} height={15} />
+        Get app
       </button>
 
       <Modal
@@ -92,16 +100,16 @@ export function GetAppButton({
         }
       >
         <div className="space-y-4">
-          <div className="flex items-start gap-3 rounded-xl border border-line bg-paper-2 p-3.5">
+          <div className="flex items-start gap-3 rounded-2xl border border-line bg-paper-2 p-4">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src={`/s/${slug}/icon.svg`}
               alt={salonName}
-              className="h-11 w-11 shrink-0 rounded-xl shadow-[0_4px_12px_-6px_rgba(25,20,17,.5)]"
+              className="h-12 w-12 shrink-0 rounded-[14px] shadow-[0_4px_12px_-6px_rgba(25,20,17,.5)]"
             />
             <div className="min-w-0">
-              <p className="text-[13.5px] font-semibold leading-snug">{salonName}</p>
-              <p className="mt-0.5 text-[12.5px] leading-snug text-muted">
+              <p className="text-[15px] font-semibold leading-snug">{salonName}</p>
+              <p className="mt-0.5 text-[13px] leading-snug text-muted">
                 Opens straight to the live queue, and lets us alert you when your turn is close.
               </p>
             </div>
@@ -124,8 +132,8 @@ export function GetAppButton({
                   other apps.
                 </>,
               ].map((step, i) => (
-                <li key={i} className="flex gap-2.5 text-[13px] leading-relaxed text-ink-2">
-                  <span className="num grid h-5 w-5 shrink-0 place-items-center rounded-full bg-ink text-[11px] font-semibold text-white">
+                <li key={i} className="flex gap-3 text-[14px] leading-relaxed text-ink-2">
+                  <span className="num grid h-6 w-6 shrink-0 place-items-center rounded-full bg-[var(--brand)] text-[12px] font-semibold text-[var(--brand-fg)]">
                     {i + 1}
                   </span>
                   <span>{step}</span>
@@ -145,8 +153,8 @@ export function GetAppButton({
                 </>,
                 <>Confirm, and {salonName} will be one tap away.</>,
               ].map((step, i) => (
-                <li key={i} className="flex gap-2.5 text-[13px] leading-relaxed text-ink-2">
-                  <span className="num grid h-5 w-5 shrink-0 place-items-center rounded-full bg-ink text-[11px] font-semibold text-white">
+                <li key={i} className="flex gap-3 text-[14px] leading-relaxed text-ink-2">
+                  <span className="num grid h-6 w-6 shrink-0 place-items-center rounded-full bg-[var(--brand)] text-[12px] font-semibold text-[var(--brand-fg)]">
                     {i + 1}
                   </span>
                   <span>{step}</span>
@@ -155,7 +163,7 @@ export function GetAppButton({
             </ol>
           )}
 
-          <p className="border-t border-line pt-3 text-[12px] leading-snug text-muted">
+          <p className="border-t border-line pt-3 text-[13px] leading-snug text-muted">
             You don&apos;t need the app to join the queue or book — it just makes it faster.
           </p>
         </div>

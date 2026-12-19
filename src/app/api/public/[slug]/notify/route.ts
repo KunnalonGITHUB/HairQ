@@ -7,6 +7,7 @@ import { customers, notifications, pushSubscriptions } from "@/lib/firestore/fie
 import { bool, fail, guarded, num, ok, str } from "@/lib/api-helpers";
 import { getSalonBySlug } from "@/lib/salon-data";
 import { sendPushToCustomers } from "@/lib/web-push";
+import { publicFeatureDenial } from "@/lib/platform/access";
 
 const REPLAY_WINDOW_MS = 10 * 60 * 1000;
 
@@ -56,7 +57,7 @@ export async function GET(request: Request, ctx: { params: Promise<{ slug: strin
       pushReady: Boolean(row?.endpoint && row?.p256dh && row?.auth && !row?.invalidAt),
       pushEndpoint: row?.endpoint ?? null,
     });
-  });
+  }, "read");
 }
 
 export async function POST(request: Request, ctx: { params: Promise<{ slug: string }> }) {
@@ -95,6 +96,11 @@ export async function POST(request: Request, ctx: { params: Promise<{ slug: stri
     const p256dh = str(rawSub?.keys?.p256dh) || null;
     const auth = str(rawSub?.keys?.auth) || null;
     const hasTransport = Boolean(endpoint && p256dh && auth);
+    if (hasTransport) {
+      // Superadmin Panel: new device subscriptions need push notifications ON.
+      const unavailable = await publicFeatureDenial(salon, "push_notifications");
+      if (unavailable) return fail(unavailable, 403);
+    }
 
     const values: Record<string, unknown> = {
       queueOptIn: bool(body.queueOptIn, true),

@@ -91,5 +91,5 @@ export async function GET(_request: Request, ctx: { params: Promise<{ slug: stri
       },
       now: now.toISOString(),
     });
-  });
+  }, "read");
 }
